@@ -35,6 +35,18 @@ class Chat:
     last_message_date: Optional[datetime] = None
     # Available for one-unread dialogs when Telegram supplied decision metadata.
     unread_message: Optional["Message"] = None
+    is_human_private: bool = False
+
+
+@dataclass(frozen=True)
+class BriefMessage:
+    id: int
+    date: datetime
+    text: str
+    outgoing: bool
+    reply_to: int | None
+    forwarded: bool
+    has_attachment: bool
 
 
 @dataclass(frozen=True)

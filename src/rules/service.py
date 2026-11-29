@@ -52,11 +52,14 @@ class RuleService:
         chat_repo: ChatRepository,
         user_repo: UserRepository,
         ai_classifier_factory: Optional[AIClassifierFactory] = None,
+        *,
+        user_id: int = 1,
     ):
         self.rule_repo = rule_repo
         self.action_repo = action_repo
         self.chat_repo = chat_repo
         self.user_repo = user_repo
+        self.user_id = user_id
         self._ai_classifier_factory = (
             ai_classifier_factory or self._create_ai_classifier
         )
@@ -380,7 +383,7 @@ class RuleService:
         check = check_current or raise_if_task_stopped
         check()
         try:
-            user = await self.user_repo.get_user(1)
+            user = await self.user_repo.get_user(self.user_id)
             check()
             rules = await self.rule_repo.get_by_chat_and_topic(chat_id, topic_id)
             check()
@@ -892,7 +895,7 @@ class RuleService:
         check()
         stored_rules = await self.rule_repo.get_all(rule_type=RuleType.AUTOREAD)
         check()
-        rules = [rule for rule in stored_rules if rule.user_id == 1]
+        rules = [rule for rule in stored_rules if rule.user_id == self.user_id]
         check()
         if not rules or not adapter.is_connected():
             return
@@ -1006,7 +1009,7 @@ class RuleService:
         with guard:
             return await self.rule_repo.set_scope(
                 Rule(
-                    user_id=1,
+                    user_id=self.user_id,
                     rule_type=rule_type,
                     chat_id=chat_id,
                     topic_id=topic_id,
@@ -1017,7 +1020,7 @@ class RuleService:
             )
 
     async def apply_autoread_to_all_topics(self, forum_id: int, enabled: bool):
-        await self.rule_repo.set_forum_autoread(1, forum_id, enabled)
+        await self.rule_repo.set_forum_autoread(self.user_id, forum_id, enabled)
 
     async def simulate_process_message(
         self,

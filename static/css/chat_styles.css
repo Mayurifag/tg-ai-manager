@@ -237,6 +237,37 @@
   color: #aaa;
 }
 
+.message-row.outgoing .hover-reaction {
+  right: auto;
+  left: -25px;
+}
+
+.message-row.outgoing .debug-process {
+  right: auto;
+  left: -60px;
+}
+
+@media (max-width: 800px) {
+  .message-bubble {
+    min-width: 75px;
+  }
+
+  .message-row .hover-reaction,
+  .message-row .debug-process {
+    right: auto;
+  }
+
+  .message-row.outgoing .hover-reaction,
+  .message-row.incoming .hover-reaction {
+    left: 0;
+  }
+
+  .message-row.outgoing .debug-process,
+  .message-row.incoming .debug-process {
+    left: 35px;
+  }
+}
+
 .hover-reaction img.emoji {
   width: 18px;
   height: 18px;

@@ -1,0 +1,20 @@
+{% import "macros/chat_card.html.j2" as cards %}
+{% if unavailable %}
+<p class="chat-list-status" role="status">Unavailable accounts:
+    {% for prefix, label in unavailable %}<a href="{{ prefix }}/">{{ label }}</a>{% if not loop.last %}, {% endif %}{% endfor %}.
+</p>
+{% endif %}
+<div class="chat-list">
+    {% for chat, id, label, prefix in rows %}
+    <div class="chat-card-wrapper" data-account-id="{{ id }}" data-chat-id="{{ chat.id }}">{{ cards.render_chat_card(chat, prefix=prefix, account_label=label) }}</div>
+    {% endfor %}
+</div>
+{% if not rows %}
+<p class="chat-list-status">{% if available %}No chats on this page.{% elif not unavailable %}No chats yet.{% else %}No chats are available to show.{% endif %}</p>
+{% endif %}
+{% if page_number > 1 or has_next %}
+<nav class="combined-pages" aria-label="Chat pages">
+    {% if page_number > 1 %}<a href="/accounts/all?page={{ page_number - 1 }}">Previous chats</a>{% endif %}
+    {% if has_next %}<a href="/accounts/all?page={{ page_number + 1 }}">Next chats</a>{% endif %}
+</nav>
+{% endif %}

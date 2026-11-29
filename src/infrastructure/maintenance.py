@@ -42,7 +42,7 @@ async def _connect_saved_account(rule_service, adapter, session, shutdown_event)
         raise_if_task_stopped()
 
 
-async def job_telegram_recovery(rule_service, user_repo, shutdown_event):
+async def job_telegram_recovery(rule_service, user_repo, shutdown_event, user_id=1):
     """Reconnect promptly and reconcile approved scopes every 10 seconds.
 
     This is a safety net, not the primary update transport. Never infer read
@@ -59,7 +59,7 @@ async def job_telegram_recovery(rule_service, user_repo, shutdown_event):
         delay = TELEGRAM_RECOVERY_INTERVAL
         try:
             user = await run_with_task_deadline(
-                lambda: user_repo.get_user(1), None, name="recovery_saved_user"
+                lambda: user_repo.get_user(user_id), None, name="recovery_saved_user"
             )
             if not user or not user.is_authenticated():
                 continue
@@ -118,6 +118,7 @@ async def job_background_maintenance(
     interactor,
     user_repo,
     shutdown_event,
+    user_id=1,
 ):
     """Clean old logs and refresh premium status."""
 
@@ -129,7 +130,7 @@ async def job_background_maintenance(
             await event_repo.cleanup_expired()
             raise_if_task_stopped()
 
-            user = await user_repo.get_user(1)
+            user = await user_repo.get_user(user_id)
             raise_if_task_stopped()
             if user and user.is_authenticated():
                 adapter = interactor.repository

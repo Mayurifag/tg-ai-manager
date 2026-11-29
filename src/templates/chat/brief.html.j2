@@ -1,0 +1,58 @@
+<dialog id="private-brief" aria-labelledby="brief-heading">
+    <header class="brief-header">
+        <h2 id="brief-heading" tabindex="-1">Brief</h2>
+        <button type="button" id="brief-close" class="brief-button">Close</button>
+    </header>
+    <section aria-labelledby="brief-reply">
+        <h3 id="brief-reply">Reply drafts</h3>
+        <p id="brief-target">Replying to the latest exchange</p>
+        <button type="button" id="brief-latest" class="brief-button" hidden>Use latest exchange</button>
+        <label for="brief-intent">What do you want to say? (optional)</label>
+        <textarea id="brief-intent" rows="2" maxlength="500" placeholder="Saturday after 6 works. Keep it casual."></textarea>
+        <button type="button" id="brief-suggest" class="brief-button brief-primary">Suggest a reply</button>
+        <p>Gemini receives chat text and relevant saved facts. The manager masks ordinary email addresses in Gemini requests, but names and other identifying details can remain. Drafts are not sent to Telegram.</p>
+        <p id="brief-reply-status" role="status"></p>
+        <ol id="brief-drafts"></ol>
+    </section>
+    <section aria-labelledby="brief-scan-heading">
+        <h3 id="brief-scan-heading">Chat memory</h3>
+        <p>Building a brief sends this chat’s text and captions to Gemini. The manager saves selected facts and quotes. Updates check new messages and may also send earlier messages and relevant saved facts.</p>
+        <div class="brief-controls">
+            <button type="button" id="brief-scan" class="brief-button" disabled>Build brief</button>
+            <button type="button" id="brief-pause" class="brief-button" hidden>Pause</button>
+        </div>
+        <p id="brief-scan-status" role="status">Build on click. Nothing scans automatically.</p>
+        <p id="brief-last-success" hidden></p>
+    </section>
+    <div id="brief-facts"></div>
+    <details id="brief-profile">
+        <summary>Private profile</summary>
+        <form id="brief-profile-form">
+            <p>Only for display here. Gemini does not use these fields.</p>
+            <fieldset disabled>
+                <label>Name <input name="name" maxlength="200"></label>
+                <label>Age <input name="age" type="number" min="0" max="130"></label>
+                <p id="brief-age-entered"></p>
+                <label>City <input name="city" maxlength="200"></label>
+                <label>Place of education <input name="education" maxlength="200"></label>
+                <label>Steam nickname <input name="steam" maxlength="200"></label>
+                <label>Where we met <input name="met" maxlength="200"></label>
+                <button type="submit" class="brief-button">Save profile</button>
+            </fieldset>
+            <p id="brief-profile-status" role="status"></p>
+        </form>
+    </details>
+    <section id="brief-profile-differences" aria-labelledby="brief-profile-differences-heading" hidden>
+        <h3 id="brief-profile-differences-heading">Different values in chat</h3>
+        <p>These chat claims do not change your private profile.</p>
+        <ul></ul>
+    </section>
+    <details id="brief-archive">
+        <summary>Saved facts and history</summary>
+        <div id="brief-archive-items"></div>
+        <button type="button" id="brief-archive-more" class="brief-button" hidden>Load older facts</button>
+        <p id="brief-archive-status" role="status"></p>
+    </details>
+    <p id="brief-fact-status" role="status"></p>
+    <button type="button" id="brief-clear" class="brief-button" hidden>Clear AI memory</button>
+</dialog>

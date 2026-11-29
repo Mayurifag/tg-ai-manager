@@ -8,6 +8,7 @@ from src.config import get_settings
 from src.container import (
     _get_tg_adapter,
     account_transition,
+    get_account,
     get_chat_interactor,
     get_rule_service,
     get_user_repo,
@@ -63,7 +64,7 @@ async def _account_bound_read(operation):
 
     def check() -> None:
         interactor._ensure_repository_current(repository)
-        if current_app.tg_adapter is not repository:
+        if _get_tg_adapter() is not repository:
             raise AccountChanged()
 
     check()
@@ -77,7 +78,7 @@ async def settings_view():
     user_repo = get_user_repo()
 
     async def render_page(check):
-        user = await user_repo.get_user(1)
+        user = await user_repo.get_user(get_account().account_id)
         check()
         if not user:
             user = User()
@@ -98,7 +99,7 @@ async def save_settings():
     except BadRequest as e:
         return bad_request(e)
 
-    current_user = await repo.get_user(1)
+    current_user = await repo.get_user(get_account().account_id)
     if not current_user:
         return jsonify({"error": "User not found"}), 404
 
@@ -119,17 +120,40 @@ async def save_settings():
 
 @settings_bp.route("/api/settings/reset", methods=["POST"])
 async def reset_account():
-    try:
-        await optional_empty_json_body()
-    except BadRequest as error:
-        return bad_request(error)
+    body = await request.get_json(silent=True)
+    if body not in ({"intent": "cancel-pending"}, {"intent": "forget-saved"}):
+        return bad_request(
+            BadRequest("Specify whether to cancel sign-in or forget the saved account.")
+        )
+    cancel_pending = body["intent"] == "cancel-pending"
     try:
         async with current_app.login_lock:
+            if current_app.shutdown_event.is_set():
+                return jsonify(error="Application is shutting down"), 503
             require_account_token(_get_tg_adapter())
+            account = get_account()
+            if (
+                account.account_id != 1
+                and current_app.accounts.get(account.account_id) is not account
+            ):
+                raise AccountChanged()
+            repo = get_user_repo()
+            if cancel_pending and (
+                current_app.pending_account_id != account.account_id
+                or await repo.get_user(account.account_id) is not None
+            ):
+                raise AccountChanged()
             with account_transition():
-                await reload_tg_adapter(session_string=None)
-                repo = get_user_repo()
-                await repo.delete_user(1)
+                if account.account_id == 1:
+                    await reload_tg_adapter(session_string=None)
+                if not cancel_pending:
+                    await repo.delete_user(account.account_id)
+                current_app.saved_account_labels.pop(account.account_id, None)
+                if account.account_id != 1:
+                    current_app.accounts.pop(account.account_id)
+                    if current_app.pending_account_id == account.account_id:
+                        current_app.pending_account_id = None
+                    await account.close()
     except AccountChanged:
         raise
     except Exception as error:
@@ -284,14 +308,31 @@ async def api_export_rules():
     # Account replacement and reset use this same lock. Do not label rules
     # fetched from one account with a subsequently activated account's ID.
     async with current_app.login_lock:
+        if (
+            get_account().account_id == 1
+            and current_app.account_id not in current_app.saved_account_labels
+        ):
+            if len(current_app.saved_account_labels) == 1:
+                account_id = next(iter(current_app.saved_account_labels))
+                account = current_app.accounts.get(account_id)
+                if account is None:
+                    raise AccountChanged()
+                request._account_scope = account
+            elif len(current_app.saved_account_labels) > 1:
+                response = jsonify(
+                    {
+                        "error": "Use an account-specific export URL when multiple accounts are saved."
+                    }
+                )
+                response.headers["Cache-Control"] = "no-store"
+                return response, 409
         all_rules = await get_rule_service().rule_repo.get_all()
-        user = await get_user_repo().get_user(1)
+        user = await get_user_repo().get_user(get_account().account_id)
         adapter = _get_tg_adapter()
-        account_id = (
-            getattr(adapter, "_self_id", None)
-            if adapter and adapter.is_connected()
-            else None
-        )
+        request._account_adapter = adapter
+        account_id = getattr(user, "telegram_id", None)
+        if (type(account_id) is not int or account_id <= 0) and adapter.is_connected():
+            account_id = getattr(adapter, "_self_id", None)
     if not user:
         user = User()
 
@@ -353,6 +394,7 @@ async def api_import_rules():
             settings.RULES_SYNC_URL,
             get_user_repo(),
             expected_account_id=adapter._self_id,
+            user_id=get_account().account_id,
             token=settings.RULES_SYNC_TOKEN,
             ai_policy_change=get_rule_service().ai_policy_change,
             is_current=lambda: (

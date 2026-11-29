@@ -13,14 +13,16 @@ short-lived action and debug history. There is also logging of actions done by m
 
 ## Setup
 
-1. Install uv
-2. **Get Telegram Credentials**
+1. Install uv and git-crypt.
+2. Run `git-crypt unlock` with an authorized GPG key. Published production images already contain the prompt bundle and
+   do not require git-crypt.
+3. **Get Telegram Credentials**
    - Go to [my.telegram.org](https://my.telegram.org)
    - Login with your phone number
    - Go to "API development tools"
    - Create a new application (values don't matter much)
    - Copy `api_id` and `api_hash` and add them into `.env`
-3. Launch app `make`.
+4. Launch app `make`.
 
 ### **Access Web Interface**
 

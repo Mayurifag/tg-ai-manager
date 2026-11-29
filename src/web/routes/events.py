@@ -3,6 +3,7 @@ import json
 
 from quart import Blueprint, current_app, render_template, request
 
+from src.container import get_account, get_chat_interactor
 from src.requests import optional_int
 from src.web.events import EventBroadcaster, RESYNC, Subscription
 from src.web.requests import BadRequest, query_values
@@ -97,7 +98,7 @@ async def event_stream():
             'data: {"type":"account_changed"}\n\n', mimetype="text/event-stream"
         )
 
-    broadcaster = current_app.events
+    broadcaster = get_account().events
     subscription = broadcaster.subscribe(chat_id, topic_id, debug == "1")
     if subscription is None:
         return "Too many event connections", 503
@@ -107,7 +108,7 @@ async def event_stream():
         before_snapshot = 0
         if snapshot is not None:
             # Subscribe before reading history so later changes are queued.
-            interactor = current_app.chat_interactor
+            interactor = get_chat_interactor()
             if chat_id is None:
                 if not interactor.is_chat_snapshot_current(snapshot):
                     frame = '{"type":"snapshot_stale"}'

@@ -60,6 +60,22 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Unlock encrypted prompts
+        env:
+          GIT_CRYPT_GPG_PRIVATE_KEY: ${{ secrets.GIT_CRYPT_GPG_PRIVATE_KEY }}
+        run: |
+          : "${GIT_CRYPT_GPG_PRIVATE_KEY:?Missing GIT_CRYPT_GPG_PRIVATE_KEY}"
+          export GNUPGHOME
+          GNUPGHOME=$(mktemp -d)
+          trap 'rm -rf "$GNUPGHOME"' EXIT
+          chmod 700 "$GNUPGHOME"
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends --yes git-crypt
+          printf '%s' "$GIT_CRYPT_GPG_PRIVATE_KEY" | gpg --batch --import
+          git-crypt unlock
+          git-crypt status -e
+          python3 -c 'from src.ai.prompts import load_prompts; load_prompts()'
+
       - name: Log in to the Container registry
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:

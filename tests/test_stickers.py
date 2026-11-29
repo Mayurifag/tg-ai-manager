@@ -3,14 +3,18 @@ import unittest
 from collections import defaultdict
 from copy import copy
 from io import BytesIO
+from unittest.mock import AsyncMock, patch
 
 from PIL import Image
-from telethon import errors, functions as api
-from telethon import types as tl
+from telethon import TelegramClient, errors, functions as api, types as tl
 from telethon.network.requeststate import RequestState
+from telethon.sessions import StringSession
 
 from src.adapters.telegram.media import MediaManager
-from src.adapters.telegram.recovering_client import _WriteAwarePacker
+from src.adapters.telegram.recovering_client import (
+    RecoveringTelegramClient,
+    _WriteAwarePacker,
+)
 from src.adapters.telegram.sticker_catalog import belongs
 from src.adapters.telegram.sticker_rpc import StickerError
 from src.adapters.telegram.stickers import StickerWorkspace
@@ -19,16 +23,49 @@ from tests.sticker_fixture import BASE_ID, FakeTelegram, art, fixture_app
 
 
 class StickerTransport(unittest.IsolatedAsyncioTestCase):
-    async def test_reconnect_packer_drops_only_marked_writes(self):
-        packer = _WriteAwarePacker(None, defaultdict(lambda: None))
+    async def test_reconnect_resets_pending_ping_before_upstream_recovery(self):
+        client = RecoveringTelegramClient(StringSession(), 1, "0" * 32)
+        client._sender._ping = 42
+
+        async def upstream_recovery():
+            self.assertIsNone(client._sender._ping)
+
+        with (
+            patch.object(
+                TelegramClient,
+                "_handle_auto_reconnect",
+                new=AsyncMock(side_effect=upstream_recovery),
+            ) as upstream,
+            patch.object(client, "catch_up", new=AsyncMock()) as catch_up,
+        ):
+            await client._handle_auto_reconnect()
+
+        upstream.assert_awaited_once_with()
+        catch_up.assert_awaited_once_with()
+
+    async def test_reconnect_requeues_reads_but_rejects_send_once_write(self):
+        class Sender:
+            def __init__(self):
+                self._send_queue = _WriteAwarePacker(None, defaultdict(lambda: None))
+                self.state = None
+
+            def send(self, request):
+                self.state = RequestState(request)
+                return self.state.future
+
+        client = RecoveringTelegramClient(StringSession(), 1, "0" * 32)
+        sender = Sender()
+        client._sender = sender
         ordinary = RequestState(api.messages.GetAllStickersRequest(0))
         request = api.messages.ReorderStickerSetsRequest([2, 1])
-        request._send_once = True
-        write = RequestState(request)
-        packer.extend([ordinary, write])
-        self.assertEqual(list(packer._deque), [ordinary])
-        with self.assertRaises(ConnectionError):
-            await write.future
+        write = asyncio.create_task(client.send_once(request))
+        await asyncio.sleep(0)
+        sender._send_queue.extend([ordinary, sender.state])
+
+        self.assertEqual(list(sender._send_queue._deque), [ordinary])
+        with self.assertRaisesRegex(ConnectionError, "write interrupted"):
+            async with asyncio.timeout(1):
+                await write
 
 
 class StickerThumbnails(unittest.IsolatedAsyncioTestCase):

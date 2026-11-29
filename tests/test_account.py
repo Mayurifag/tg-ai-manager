@@ -1,10 +1,23 @@
+import os
 import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+from quart import jsonify
+from telethon.errors import FloodWaitError
+
+from src.adapters.telegram import TelethonAdapter
 from src.application.interactors import ChatInteractor
+from src.config import get_settings
+from src.domain.models import Chat, ChatType
+from src.rules.models import Rule
+from src.rules.service import RuleService
 from src.users.models import User
 from src.web import create_app
+from src.web.events import EventBroadcaster
 
 
 class AccountScope(unittest.IsolatedAsyncioTestCase):
@@ -33,7 +46,10 @@ class AccountScope(unittest.IsolatedAsyncioTestCase):
 
     async def test_stale_page_cannot_read_or_reset_replacement_account(self):
         for path in ("/api/chat/42/read", "/api/settings/reset"):
-            result = await self.client.post(path, headers=self.headers("old"), json={})
+            body = {"intent": "forget-saved"} if path.endswith("/reset") else {}
+            result = await self.client.post(
+                path, headers=self.headers("old"), json=body
+            )
             self.assertEqual(result.status_code, 409)
         self.adapter.mark_as_read.assert_not_called()
         result = await self.client.post(
@@ -48,6 +64,121 @@ class AccountScope(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIn(b"account_changed", await result.get_data())
         self.assertEqual(self.app.events.client_count, 0)
+
+    def isolated_app(self):
+        directory = self.enterContext(TemporaryDirectory())
+        self.enterContext(
+            patch.dict(
+                os.environ,
+                DB_PATH=str(Path(directory) / "test.db"),
+                TG_API_ID="1",
+                TG_API_HASH="fixture",
+            )
+        )
+        get_settings.cache_clear()
+        self.addCleanup(get_settings.cache_clear)
+        return create_app()
+
+    async def test_failed_qr_replacement_returns_token_only_to_initiating_page(self):
+        app = self.isolated_app()
+        async with app.test_app() as running:
+            client = running.test_client()
+            await app.user_repo.create_user(self.user)
+            app.saved_account_labels[1] = self.user.username
+            original = app.tg_adapter.account_token
+            page = await client.get("/login")
+            self.assertIn(
+                f'data-account="{original}"', await page.get_data(as_text=True)
+            )
+            with patch.object(
+                TelethonAdapter,
+                "start_qr_login",
+                side_effect=FloodWaitError(None, capture=7),
+            ):
+                failed = await client.post(
+                    "/api/auth/qr/start", headers=self.headers(original)
+                )
+            self.assertEqual(failed.status_code, 429)
+            self.assertEqual(failed.headers["Retry-After"], "7")
+            token = failed.headers.get("X-Account-Token")
+            self.assertEqual(token, app.tg_adapter.account_token)
+            self.assertNotEqual(token, original)
+            forget = {"intent": "forget-saved"}
+            for path, body in (
+                ("/api/auth/qr/start", {}),
+                ("/api/settings/reset", forget),
+            ):
+                stale = await client.post(
+                    path, headers=self.headers(original), json=body
+                )
+                self.assertEqual(stale.status_code, 409)
+                self.assertNotIn("X-Account-Token", stale.headers)
+            self.assertIsNotNone(await app.user_repo.get_user(1))
+            result = await client.post(
+                "/api/settings/reset", headers=self.headers(token), json=forget
+            )
+            self.assertEqual(result.status_code, 200)
+            self.assertIsNone(await app.user_repo.get_user(1))
+
+    async def test_cancel_after_login_preserves_saved_account_and_rules(self):
+        app = self.isolated_app()
+        async with app.test_app() as running:
+            client = running.test_client()
+            await client.get("/accounts/add")
+            account_id = app.pending_account_id
+            account = app.accounts[account_id]
+            self.assertIsNot(account.brief_ai_lock, app.brief_ai_lock)
+            adapter = account.tg_adapter
+            headers = self.headers(adapter.account_token)
+            base = f"/accounts/{account_id}/api"
+            adapter._login_attempt_id = "attempt"
+            adapter._qr_status = "authorized"
+            adapter.self_profile = SimpleNamespace(id=42, username="example")
+            with (
+                patch.object(adapter, "get_session_string", return_value="fixture"),
+                patch.object(adapter, "activate_login"),
+                patch("src.web.routes.auth.start_account_jobs"),
+            ):
+                login = await client.get(f"{base}/auth/qr/status?attempt_id=attempt")
+            self.assertEqual(await login.get_json(), {"status": "authorized"})
+            self.assertIsNone(app.pending_account_id)
+            rules = account.rule_service.rule_repo
+            saved = await rules.set_scope(Rule(user_id=account_id, chat_id=7), True)
+            await client.get("/accounts/add")
+            pending = app.accounts[app.pending_account_id]
+
+            for options, expected in (
+                ({}, 400),
+                ({"json": {"intent": "cancel-pending"}}, 409),
+            ):
+                result = await client.post(
+                    f"{base}/settings/reset", headers=headers, **options
+                )
+                self.assertEqual(result.status_code, expected)
+                self.assertIs(app.accounts[account_id], account)
+                self.assertEqual(
+                    (await app.user_repo.get_user(account_id)).telegram_id, 42
+                )
+                self.assertEqual(await rules.get_all(), [saved])
+
+            cancel = await client.post(
+                f"/accounts/{pending.account_id}/api/settings/reset",
+                headers=self.headers(pending.tg_adapter.account_token),
+                json={"intent": "cancel-pending"},
+            )
+            self.assertEqual(cancel.status_code, 200)
+            self.assertIsNone(app.pending_account_id)
+            self.assertNotIn(pending.account_id, app.accounts)
+            self.assertEqual(await rules.get_all(), [saved])
+
+            forget = await client.post(
+                f"{base}/settings/reset",
+                headers=headers,
+                json={"intent": "forget-saved"},
+            )
+            self.assertEqual(forget.status_code, 200)
+            self.assertIsNone(await app.user_repo.get_user(account_id))
+            self.assertEqual(await rules.get_all(), [])
 
     async def test_saved_identity_allows_qr_start_without_old_connection(self):
         self.adapter.is_connected = lambda: False
@@ -99,3 +230,255 @@ class AccountScope(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(result.status_code, 400)
         importer.assert_not_called()
+
+    async def test_unscoped_export_selects_one_secondary_and_rejects_ambiguity(self):
+        def account(account_id):
+            return SimpleNamespace(
+                account_id=account_id,
+                tg_adapter=SimpleNamespace(
+                    _retired=False,
+                    display_name=f"Account {account_id}",
+                    is_connected=lambda: False,
+                ),
+                rule_service=SimpleNamespace(
+                    rule_repo=SimpleNamespace(get_all=AsyncMock(return_value=[]))
+                ),
+            )
+
+        self.app.accounts[2] = account(2)
+        self.app.saved_account_labels = {2: "@second"}
+        token = "x" * 32
+        with patch(
+            "src.web.routes.settings.get_settings",
+            return_value=SimpleNamespace(RULES_EXPORT_TOKEN=token),
+        ):
+            selected = await self.client.get(
+                "/api/rules/export", headers={"Authorization": f"Bearer {token}"}
+            )
+            self.app.accounts[3] = account(3)
+            self.app.saved_account_labels[3] = "@third"
+            result = await self.client.get(
+                "/api/rules/export", headers={"Authorization": f"Bearer {token}"}
+            )
+        self.assertEqual(selected.status_code, 200)
+        self.assertEqual(result.status_code, 409)
+        self.assertIn("account-specific", (await result.get_json())["error"])
+
+    async def test_disconnected_export_uses_the_saved_telegram_identity(self):
+        account = SimpleNamespace(
+            account_id=2,
+            tg_adapter=SimpleNamespace(
+                _retired=False,
+                display_name="Second Account",
+                is_connected=lambda: False,
+            ),
+            rule_service=SimpleNamespace(
+                rule_repo=SimpleNamespace(get_all=AsyncMock(return_value=[]))
+            ),
+        )
+        self.app.accounts[2] = account
+        self.app.saved_account_labels = {2: "@second"}
+        token = "x" * 32
+
+        with patch(
+            "src.web.routes.settings.get_settings",
+            return_value=SimpleNamespace(RULES_EXPORT_TOKEN=token),
+        ):
+            result = await self.client.get(
+                "/api/rules/export", headers={"Authorization": f"Bearer {token}"}
+            )
+
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual((await result.get_json())["account_id"], 42)
+
+    async def test_export_discards_a_retired_account_response(self):
+        adapter = SimpleNamespace(
+            _retired=False,
+            display_name="Second Account",
+            is_connected=lambda: False,
+        )
+        account = SimpleNamespace(
+            account_id=2,
+            tg_adapter=adapter,
+            rule_service=SimpleNamespace(
+                rule_repo=SimpleNamespace(get_all=AsyncMock(return_value=[]))
+            ),
+        )
+        self.app.accounts[2] = account
+        self.app.saved_account_labels = {2: "@second"}
+        token = "x" * 32
+
+        def retire_during_response(payload):
+            response = jsonify(payload)
+            adapter._retired = True
+            return response
+
+        with (
+            patch(
+                "src.web.routes.settings.get_settings",
+                return_value=SimpleNamespace(RULES_EXPORT_TOKEN=token),
+            ),
+            patch(
+                "src.web.routes.settings.jsonify",
+                side_effect=retire_during_response,
+            ),
+        ):
+            result = await self.client.get(
+                "/api/rules/export", headers={"Authorization": f"Bearer {token}"}
+            )
+
+        self.assertEqual(result.status_code, 409)
+        self.assertNotIn('"account_id":42', await result.get_data(as_text=True))
+
+    def add_second_account(self):
+        def chat(name, unread, day):
+            return Chat(
+                id=42,
+                name=name,
+                unread_count=unread,
+                type=ChatType.USER,
+                image_url="/media/avatar/42",
+                last_message_date=datetime(2026, 11, day, tzinfo=timezone.utc),
+            )
+
+        self.adapter.get_chats = AsyncMock(return_value=[chat("Newer read", 0, 28)])
+        other = SimpleNamespace(
+            _retired=False,
+            account_token="secondary",
+            is_connected=lambda: True,
+            mark_as_read=AsyncMock(),
+            display_name="Second Account",
+            profile_avatar_id=None,
+            get_chats=AsyncMock(return_value=[chat("Older unread", 3, 27)]),
+            get_chat_avatar=AsyncMock(return_value=b"second-avatar"),
+        )
+        account = SimpleNamespace(
+            account_id=2,
+            tg_adapter=other,
+            chat_interactor=ChatInteractor(other, None, None),
+            user_repo=self.app.user_repo,
+            events=EventBroadcaster(prefix="/accounts/2"),
+        )
+        self.app.accounts[2] = account
+        self.app.saved_account_labels = {1: "@example", 2: "@secondary"}
+        second = User(id=2, username="@secondary", session_string="second-fixture")
+        self.app.user_repo.get_user.side_effect = {1: self.user, 2: second}.get
+        return other
+
+    async def test_combined_feed_keeps_and_labels_same_chat_under_both_accounts(self):
+        other = self.add_second_account()
+        page = await self.client.get("/accounts/all")
+        html = await page.get_data(as_text=True)
+        self.assertEqual(page.status_code, 200)
+        self.assertLess(html.index("Older unread"), html.index("Newer read"))
+        for prefix, label in (("", "@example"), ("/accounts/2", "@secondary")):
+            self.assertIn(f'class="chat-account">{label}', html)
+            self.assertIn(f'href="{prefix}/chat/42"', html)
+            self.assertIn(f'src="{prefix}/media/avatar/42"', html)
+
+        page = await self.client.get("/accounts/2/")
+        html = await page.get_data(as_text=True)
+        self.assertEqual(page.status_code, 200)
+        self.assertIn("Older unread", html)
+        self.assertNotIn("Newer read", html)
+
+        other.is_connected = lambda: False
+        page = await self.client.get("/accounts/all?fragment=1")
+        html = await page.get_data(as_text=True)
+        self.assertIn("Unavailable accounts", html)
+        self.assertIn("Newer read", html)
+        self.assertNotIn("Older unread", html)
+
+        self.adapter.is_connected = lambda: False
+        page = await self.client.get("/")
+        self.assertEqual(page.location, "/login")
+        del self.app.saved_account_labels[1]
+        page = await self.client.get("/")
+        self.assertEqual(page.location, "/accounts/all")
+
+    async def test_combined_feed_discards_a_retired_account_response(self):
+        other = self.add_second_account()
+
+        async def retire_during_render(*_, **__):
+            other._retired = True
+            return "stale account content"
+
+        with patch(
+            "src.web.routes.accounts.render_template",
+            side_effect=retire_during_render,
+        ):
+            page = await self.client.get("/accounts/all")
+
+        self.assertEqual(page.status_code, 409)
+        self.assertNotIn("stale account content", await page.get_data(as_text=True))
+
+    async def test_health_discards_a_retired_account_response(self):
+        self.adapter._source_session_string = "fixture"
+        self.adapter._login_attempt_id = None
+        self.adapter._login_finalized = True
+        self.adapter._self_id = 42
+        self.adapter.client = SimpleNamespace(reconnect_count=0)
+        self.adapter._write_queue = SimpleNamespace(
+            queue_size=lambda: 0, is_running=lambda: True
+        )
+        self.app.event_bus = SimpleNamespace(_subscribers=[])
+
+        def retire_during_response(payload):
+            response = jsonify(payload)
+            self.adapter._retired = True
+            return response
+
+        with (
+            patch(
+                "src.web.routes.health._check_sqlite",
+                AsyncMock(return_value=True),
+            ),
+            patch(
+                "src.web.routes.health._check_valkey",
+                AsyncMock(return_value=True),
+            ),
+            patch(
+                "src.web.routes.health._check_account",
+                AsyncMock(return_value=(True, True)),
+            ),
+            patch(
+                "src.web.routes.health.jsonify",
+                side_effect=retire_during_response,
+            ),
+        ):
+            result = await self.client.get("/api/health")
+
+        self.assertEqual(result.status_code, 409)
+        self.assertNotIn('"status":"ok"', await result.get_data(as_text=True))
+
+    async def test_scoped_mutation_and_media_only_use_the_selected_account(self):
+        other = self.add_second_account()
+        path = "/accounts/2/api/chat/42/read"
+        stale = await self.client.post(path, headers=self.headers("current"), json={})
+        self.assertEqual(stale.status_code, 409)
+        other.mark_as_read.assert_not_called()
+        result = await self.client.post(
+            path, headers=self.headers("secondary"), json={}
+        )
+        self.assertEqual(result.status_code, 202)
+        other.mark_as_read.assert_awaited_once()
+        self.adapter.mark_as_read.assert_not_called()
+
+        image = await self.client.get("/accounts/2/media/avatar/42")
+        self.assertEqual(await image.get_data(), b"second-avatar")
+        self.adapter.get_chat_avatar.assert_not_called()
+
+    async def test_secondary_account_reconciles_its_autoread_rules(self):
+        adapter = SimpleNamespace(
+            _retired=False,
+            is_connected=lambda: True,
+            get_all_unread_chats=AsyncMock(return_value=[]),
+        )
+        rule_repo = SimpleNamespace(
+            get_all=AsyncMock(return_value=[Rule(user_id=2, chat_id=7)])
+        )
+        service = RuleService(rule_repo, None, adapter, None, user_id=2)
+
+        await service.reconcile_autoread(adapter)
+
+        adapter.get_all_unread_chats.assert_awaited_once_with([7])

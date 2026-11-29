@@ -2,7 +2,15 @@ import asyncio
 import secrets
 import sqlite3
 
-from quart import Blueprint, current_app, jsonify, redirect, render_template, request
+from quart import (
+    Blueprint,
+    after_this_request,
+    current_app,
+    jsonify,
+    redirect,
+    render_template,
+    request,
+)
 from telethon import utils
 from telethon.errors import (
     FloodWaitError,
@@ -15,7 +23,9 @@ from src.adapters.telegram.query_errors import unavailable
 from src.config import get_settings
 from src.container import (
     _get_tg_adapter,
+    account_path,
     account_transition,
+    get_account,
     get_rule_service,
     get_user_repo,
     reload_tg_adapter,
@@ -29,6 +39,7 @@ from src.infrastructure.tasks import (
     run_with_task_deadline,
 )
 from src.users.models import User
+from src.web.account_runtime import start_account_jobs
 from src.web.requests import (
     BadRequest,
     PasswordRequest,
@@ -44,14 +55,6 @@ auth_bp = Blueprint("auth", __name__)
 PASSWORD_HINT_TIMEOUT = 10.0
 
 
-def _account_mismatch_response():
-    return jsonify(
-        {
-            "error": "This is a different Telegram account. Forget the saved account before switching."
-        }
-    ), 409
-
-
 def _account_storage_unavailable(error: sqlite3.Error):
     logger.error("auth_storage_unavailable", category=type(error).__name__)
     return jsonify(
@@ -61,7 +64,7 @@ def _account_storage_unavailable(error: sqlite3.Error):
 
 @auth_bp.route("/login", methods=["GET"])
 async def login_page():
-    app = current_app._get_current_object()  # noqa: SLF001
+    app = get_account()
     adapter = _get_tg_adapter()
     revision = app._account_transition_revision
 
@@ -94,10 +97,12 @@ async def login_page():
     async def render_page():
         try:
             check()
-            user = await get_user_repo().get_user(1)
+            user = await get_user_repo().get_user(app.account_id)
             check()
             if user and user.is_authenticated() and state[-1]:
-                return redirect("/")
+                return redirect(account_path("/"))
+            if app.account_id == 1 and (not user or not user.session_string):
+                return redirect("/accounts/add")
             return await render_template("auth/login.html.j2")
         finally:
             check()
@@ -120,7 +125,9 @@ async def qr_start():
             if current.is_connected():
                 return jsonify({"status": "authorized"})
             user = await run_with_task_deadline(
-                lambda: get_user_repo().get_user(1), None, name="qr_saved_account"
+                lambda: get_user_repo().get_user(get_account().account_id),
+                None,
+                name="qr_saved_account",
             )
             expected_account_id = None
             if user and user.session_string:
@@ -138,6 +145,13 @@ async def qr_start():
                     ), 409
             await reload_tg_adapter(session_string=None)
             adapter = _get_tg_adapter()
+
+            @after_this_request
+            async def include_replacement_token(response):
+                if response.status_code >= 400:
+                    response.headers["X-Account-Token"] = adapter.account_token
+                return response
+
             _ensure_login_active(adapter)
             adapter._expected_login_account_id = expected_account_id
             adapter._login_attempt_id = secrets.token_urlsafe(24)
@@ -164,8 +178,8 @@ async def qr_start():
                     "account_token": adapter.account_token,
                 }
             )
-    except AccountMismatchError:
-        return _account_mismatch_response()
+    except AccountLoginConflict as error:
+        return jsonify(error=str(error)), 409
     except FloodWaitError as error:
         raise unavailable(error) from error
     except TelegramUnavailable, SecretStorageError, AccountChanged:
@@ -197,8 +211,8 @@ async def qr_status():
             try:
                 if not adapter._login_finalized:
                     await _finish_login_locked(adapter)
-            except AccountMismatchError:
-                return _account_mismatch_response()
+            except AccountLoginConflict as error:
+                return jsonify(error=str(error)), 409
             except FloodWaitError as error:
                 raise unavailable(error) from error
             except TelegramUnavailable, SecretStorageError:
@@ -269,8 +283,8 @@ async def login_2fa():
         return jsonify({"status": "ok"})
     except PasswordHashInvalidError:
         return jsonify({"error": "Incorrect password"}), 400
-    except AccountMismatchError:
-        return _account_mismatch_response()
+    except AccountLoginConflict as error:
+        return jsonify(error=str(error)), 409
     except FloodWaitError as error:
         raise unavailable(error) from error
     except TelegramUnavailable, SecretStorageError:
@@ -287,7 +301,7 @@ async def login_2fa():
         raise_if_cancelled()
 
 
-class AccountMismatchError(RuntimeError):
+class AccountLoginConflict(RuntimeError):
     pass
 
 
@@ -311,6 +325,7 @@ def _ensure_login_active(adapter) -> None:
 def _login_is_active(adapter) -> bool:
     return (
         not current_app.shutdown_event.is_set()
+        and not get_account().shutdown_event.is_set()
         and _get_tg_adapter() is adapter
         and not getattr(adapter, "_retired", False)
     )
@@ -347,12 +362,15 @@ async def _finalize_login_locked(adapter):
     is_premium = getattr(me, "premium", False)
 
     repo = get_user_repo()
-    existing_user = await repo.get_user(1)
+    account = get_account()
+    existing_user = await repo.get_user(account.account_id)
     _ensure_login_active(adapter)
 
     if existing_user:
         if existing_user.session_string and adapter._expected_login_account_id != me.id:
-            raise AccountMismatchError("Telegram account does not match saved account")
+            raise AccountLoginConflict(
+                "This is a different Telegram account. Scan the QR code with the saved account, or use Add account."
+            )
         updated = await repo.update_fields(
             existing_user.id,
             {
@@ -366,28 +384,48 @@ async def _finalize_login_locked(adapter):
         if not updated:
             raise RuntimeError("Account changed during login")
     else:
-        await repo.create_user(
-            User(
-                id=1,
-                api_id=settings.TG_API_ID,
-                api_hash=settings.TG_API_HASH,
-                username=username,
-                session_string=session_string,
-                telegram_id=me.id,
-                is_premium=is_premium,
+        if current_app.pending_account_id != account.account_id:
+            raise AccountChanged()
+        if 1 in current_app.saved_account_labels:
+            legacy = await repo.get_user(1)
+            _ensure_login_active(adapter)
+            if legacy and legacy.session_string and legacy.telegram_id is None:
+                raise AccountLoginConflict(
+                    "Reconnect or forget the original account before adding another one."
+                )
+        adapter._expected_login_account_id = me.id
+        try:
+            await repo.create_user(
+                User(
+                    id=account.account_id,
+                    api_id=settings.TG_API_ID,
+                    api_hash=settings.TG_API_HASH,
+                    username=username,
+                    session_string=session_string,
+                    telegram_id=me.id,
+                    is_premium=is_premium,
+                    autoread_bots="",
+                )
             )
-        )
+        except sqlite3.IntegrityError as error:
+            if error.sqlite_errorcode == sqlite3.SQLITE_CONSTRAINT_UNIQUE:
+                raise AccountLoginConflict(
+                    "This account is already saved. Choose it from the account list."
+                ) from None
+            raise
     _ensure_login_active(adapter)
     adapter._expected_login_account_id = me.id
+    current_app.saved_account_labels[account.account_id] = username
     await adapter.activate_login(
         session_string, is_current=lambda: _login_is_active(adapter)
     )
     _ensure_login_active(adapter)
     logger.info("auth_login_completed", premium=is_premium)
 
-    rule_service = get_rule_service()
-    # Trigger a startup scan now that we are connected,
-    # to catch any unread messages that existed before/during login.
-    current_app.managed_tasks.create(
-        rule_service.run_startup_scan(adapter), "startup_scan"
-    )
+    if current_app.pending_account_id == account.account_id:
+        start_account_jobs(account)
+        current_app.pending_account_id = None
+    else:
+        account.managed_tasks.create(
+            get_rule_service().run_startup_scan(adapter), "startup_scan"
+        )

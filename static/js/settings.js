@@ -30,7 +30,7 @@ async function patchSetting(payload) {
   saveButtons.forEach((button) => (button.disabled = true));
   setStatus("Saving…");
   try {
-    const res = await fetch("/api/settings", {
+    const res = await window.TG.fetch("/api/settings", {
       method: "PATCH",
       headers: {
         "Content-Type": "application/json",
@@ -261,7 +261,7 @@ importRules?.addEventListener("click", async () => {
   importRules.disabled = true;
   status.textContent = "Importing rules…";
   try {
-    const response = await fetch("/api/rules/import", {
+    const response = await window.TG.fetch("/api/rules/import", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -364,7 +364,7 @@ function buildGroupHTML(chatId, data) {
 
   return `
         <div class="rule-group-card" data-chat-id="${window.TG.escapeHtml(chatId)}">
-            <a href="/chat/${window.TG.escapeHtml(chatId)}" class="rg-header" title="Open Chat">
+            <a href="${window.TG.accountPath("/chat/")}${window.TG.escapeHtml(chatId)}" class="rg-header" title="Open Chat">
                 <div class="rg-avatar">?</div>
                 <div class="rg-info">
                     <div class="rg-name">Chat ID: ${window.TG.escapeHtml(chatId)}</div>
@@ -386,7 +386,9 @@ async function loadRules() {
   activeRulesLoad = controller;
   const timeout = setTimeout(() => controller.abort(), RULES_LOAD_TIMEOUT);
   try {
-    const res = await fetch("/api/rules", { signal: controller.signal });
+    const res = await window.TG.fetch("/api/rules", {
+      signal: controller.signal,
+    });
     if (!res.ok) {
       const error = new Error(`HTTP ${res.status}`);
       if (res.status === 503) {
@@ -469,7 +471,7 @@ async function enrichRuleCards() {
       controller.signal.addEventListener("abort", abort, { once: true });
       const timeout = setTimeout(abort, ENRICHMENT_REQUEST_TIMEOUT);
       try {
-        const res = await fetch(`/api/chat/${id}/info`, {
+        const res = await window.TG.fetch(`/api/chat/${id}/info`, {
           signal: requestController.signal,
         });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -477,7 +479,7 @@ async function enrichRuleCards() {
         if (typeof data.name !== "string") throw new Error("Invalid chat info");
         if (controller.signal.aborted) return;
         const avatar = data.avatar_url
-          ? `<img src="${window.TG.escapeHtml(data.avatar_url)}" style="width:100%;height:100%;border-radius:50%;object-fit:cover;">`
+          ? `<img src="${window.TG.escapeHtml(window.TG.accountPath(data.avatar_url))}" alt="" style="width:100%;height:100%;border-radius:50%;object-fit:cover;">`
           : window.TG.escapeHtml(data.name.charAt(0).toUpperCase());
         for (const { element, kind } of elements) {
           element.querySelector(
@@ -527,7 +529,7 @@ window.deleteRule = async function (ruleId) {
   if (!confirm("Delete this rule?")) return;
   setRuleDeleteState(id, "pending");
   try {
-    const res = await fetch(`/api/rules/${ruleId}`, {
+    const res = await window.TG.fetch(`/api/rules/${ruleId}`, {
       method: "DELETE",
       headers: window.TG.mutationHeaders,
     });
@@ -558,19 +560,23 @@ if (resetBtn) {
   resetBtn.addEventListener("click", async () => {
     if (
       !confirm(
-        "Forget this account and its rules on this manager? This does not revoke the Telegram session. Existing action and debug logs are retained until their normal expiry.",
+        "Forget this account and its rules? The manager keeps private chat profiles, facts and saved quotes. Action and debug logs remain until expiry. This does not revoke the Telegram session.",
       )
     )
       return;
     resetBtn.textContent = "Resetting...";
     resetBtn.disabled = true;
     try {
-      const res = await fetch("/api/settings/reset", {
+      const res = await window.TG.fetch("/api/settings/reset", {
         method: "POST",
-        headers: window.TG.mutationHeaders,
+        headers: {
+          ...window.TG.mutationHeaders,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ intent: "forget-saved" }),
       });
       if (res.ok) {
-        window.location.href = "/login";
+        window.location.href = "/accounts/all";
       } else {
         alert(
           "Could not confirm whether the account was forgotten. Refresh and check before retrying.",

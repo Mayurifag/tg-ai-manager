@@ -11,6 +11,10 @@ from src.rules.validation import stored_autoreact_options
 
 
 class SqliteRuleRepository(BaseSqliteRepository, RuleRepository):
+    def __init__(self, db_path: str = "data.db", *, user_id: int = 1):
+        super().__init__(db_path)
+        self.user_id = user_id
+
     def _parse_config(
         self, config_str: Optional[str], rule_id: Optional[int] = None
     ) -> Dict[str, Any]:
@@ -45,6 +49,9 @@ class SqliteRuleRepository(BaseSqliteRepository, RuleRepository):
     async def set_scope(
         self, rule: Rule, enabled: bool, *, update_config: bool = False
     ) -> Optional[Rule]:
+        if rule.user_id != self.user_id:
+            raise ValueError("Rule belongs to another account")
+
         def _set():
             with self._connect() as conn:
                 conn.execute("BEGIN IMMEDIATE")
@@ -95,6 +102,9 @@ class SqliteRuleRepository(BaseSqliteRepository, RuleRepository):
     async def set_forum_autoread(
         self, user_id: int, chat_id: int, enabled: bool
     ) -> None:
+        if user_id != self.user_id:
+            raise ValueError("Rule belongs to another account")
+
         def _set():
             with self._connect() as conn:
                 conn.execute("BEGIN IMMEDIATE")
@@ -122,10 +132,10 @@ class SqliteRuleRepository(BaseSqliteRepository, RuleRepository):
                     """
                     SELECT id, user_id, rule_type, chat_id, topic_id, config, created_at, updated_at
                     FROM rules
-                    WHERE chat_id = ? AND (topic_id = ? OR topic_id IS NULL)
+                    WHERE user_id = ? AND chat_id = ? AND (topic_id = ? OR topic_id IS NULL)
                     ORDER BY topic_id DESC NULLS LAST
                 """,
-                    (chat_id, topic_id),
+                    (self.user_id, chat_id, topic_id),
                 )
                 return [self._row_to_rule(row) for row in cursor]
 
@@ -139,10 +149,10 @@ class SqliteRuleRepository(BaseSqliteRepository, RuleRepository):
                     """
                     SELECT id, user_id, rule_type, chat_id, topic_id, config, created_at, updated_at
                     FROM rules
-                    WHERE (? IS NULL OR rule_type = ?)
+                    WHERE user_id = ? AND (? IS NULL OR rule_type = ?)
                     ORDER BY chat_id ASC, topic_id ASC NULLS FIRST
                 """,
-                    (kind, kind),
+                    (self.user_id, kind, kind),
                 )
                 return [self._row_to_rule(row) for row in cursor]
 
@@ -151,6 +161,9 @@ class SqliteRuleRepository(BaseSqliteRepository, RuleRepository):
     async def delete(self, rule_id: int) -> None:
         def _delete():
             with self._connect() as conn:
-                conn.execute("DELETE FROM rules WHERE id = ?", (rule_id,))
+                conn.execute(
+                    "DELETE FROM rules WHERE user_id = ? AND id = ?",
+                    (self.user_id, rule_id),
+                )
 
         await self._execute(_delete)

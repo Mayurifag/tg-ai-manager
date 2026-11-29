@@ -50,6 +50,7 @@ async def import_rules_from_remote(
     token: str | None = None,
     is_current: Callable[[], bool] | None = None,
     ai_policy_change: Callable[[], AbstractContextManager[None]],
+    user_id: int = 1,
 ) -> int:
     """Replace local rules only after validating the entire export."""
     raise_if_cancelled()
@@ -63,6 +64,7 @@ async def import_rules_from_remote(
             token,
             is_current,
             ai_policy_change,
+            user_id,
         )
     except httpx2.HTTPStatusError as exc:
         logger.warning(
@@ -110,6 +112,7 @@ async def _do_sync(
     token: str | None,
     is_current: Callable[[], bool] | None,
     ai_policy_change: Callable[[], AbstractContextManager[None]],
+    user_id: int,
 ) -> int:
     # Only explicitly local endpoints may use HTTP or omit a bearer token.
     # An account ID in the export does not authenticate its source.
@@ -136,7 +139,7 @@ async def _do_sync(
 
     # Bind the import to the account that initiated it, not whichever user
     # happens to exist after a potentially slow network request.
-    user = await user_repo.get_user(1)
+    user = await user_repo.get_user(user_id)
     if not user or not user.is_authenticated():
         raise AccountChanged()
     _check_current(is_current)
@@ -239,7 +242,7 @@ async def _do_sync(
         scopes.add(scope)
         rules.append(
             Rule(
-                user_id=1,
+                user_id=user.id,
                 rule_type=rule_type,
                 chat_id=chat_id,
                 topic_id=topic_id,

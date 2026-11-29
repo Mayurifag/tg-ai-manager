@@ -161,7 +161,7 @@ async function fetchListPage(url, allowExpired = false) {
   const controller = (listRequestController = new AbortController());
   const timeout = setTimeout(() => controller.abort(), LIST_REQUEST_TIMEOUT);
   try {
-    const response = await fetch(url, { signal: controller.signal });
+    const response = await window.TG.fetch(url, { signal: controller.signal });
     if (allowExpired && response.status === 410) return null;
     checkListResponse(response);
     return await response.json();
@@ -302,7 +302,7 @@ chatList.addEventListener("click", async (event) => {
   button.disabled = true;
 
   try {
-    const response = await fetch(`/api/chat/${chatId}/read`, {
+    const response = await window.TG.fetch(`/api/chat/${chatId}/read`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -385,7 +385,7 @@ async function fetchCard(chatId, state) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), LIST_REQUEST_TIMEOUT);
   try {
-    const response = await fetch(`/api/chat/${chatId}/card`, {
+    const response = await window.TG.fetch(`/api/chat/${chatId}/card`, {
       signal: controller.signal,
     });
     checkListResponse(response);

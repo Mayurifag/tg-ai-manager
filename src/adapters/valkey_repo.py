@@ -115,9 +115,12 @@ class BaseValkeyLogRepository(Generic[T]):
 
 
 class ValkeyActionRepository(BaseValkeyLogRepository[ActionLog], ActionRepository):
-    def __init__(self, redis_url: str):
+    def __init__(self, redis_url: str, *, user_id: int = 1):
+        suffix = f":{user_id}" if user_id != 1 else ""
         super().__init__(
-            redis_url, key_prefix="action_log", ttl_seconds=LOG_RETENTION_SECONDS
+            redis_url,
+            key_prefix=f"action_log{suffix}",
+            ttl_seconds=LOG_RETENTION_SECONDS,
         )
         self.sequence_key = "action_log_seq"
 
@@ -157,9 +160,12 @@ class ValkeyActionRepository(BaseValkeyLogRepository[ActionLog], ActionRepositor
 
 
 class ValkeyEventRepository(BaseValkeyLogRepository[SystemEvent], EventRepository):
-    def __init__(self, redis_url: str):
+    def __init__(self, redis_url: str, *, user_id: int = 1):
+        suffix = f":{user_id}" if user_id != 1 else ""
         super().__init__(
-            redis_url, key_prefix="system_events", ttl_seconds=LOG_RETENTION_SECONDS
+            redis_url,
+            key_prefix=f"system_events{suffix}",
+            ttl_seconds=LOG_RETENTION_SECONDS,
         )
 
     async def add_event(self, event: SystemEvent) -> None:

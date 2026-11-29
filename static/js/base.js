@@ -1,4 +1,7 @@
 window.TG = window.TG || {};
+window.TG.accountPath = (path) => window.TG_CONFIG.prefix + path;
+window.TG.fetch = (path, options) =>
+  fetch(window.TG.accountPath(path), options);
 window.TG.mutationHeaders = {
   "X-Requested-With": "XMLHttpRequest",
   "X-Account-Token": window.TG_CONFIG.account,
@@ -262,6 +265,17 @@ document.addEventListener("DOMContentLoaded", () => {
   let reconnectTimer;
   let reconnectDelay = EVENT_RECONNECT_DELAY;
 
+  function closeEventStream() {
+    if (!eventSource) return;
+    eventSource.close();
+    eventSource = null;
+    document.dispatchEvent(
+      new CustomEvent("tg:event", {
+        detail: { type: "event_stream_disconnected" },
+      }),
+    );
+  }
+
   function connectEvents(resyncOnOpen = false) {
     const params = new URLSearchParams({ account: window.TG_CONFIG.account });
     if (window.TG_CHAT) {
@@ -275,12 +289,11 @@ document.addEventListener("DOMContentLoaded", () => {
       document.getElementById("chat-list-end")?.dataset.snapshot;
     if (!resyncOnOpen && snapshot) params.set("snapshot", snapshot);
     const source = (eventSource = new EventSource(
-      `/api/events/stream?${params}`,
+      window.TG.accountPath(`/api/events/stream?${params}`),
     ));
     function reconnect() {
       if (eventSource !== source) return;
-      source.close();
-      eventSource = null;
+      closeEventStream();
       reconnectTimer = setTimeout(() => connectEvents(true), reconnectDelay);
       reconnectDelay = Math.min(reconnectDelay * 2, 60_000);
     }
@@ -288,11 +301,13 @@ document.addEventListener("DOMContentLoaded", () => {
     source.onopen = () => {
       if (eventSource !== source) return;
       reconnectDelay = EVENT_RECONNECT_DELAY;
-      if (resyncOnOpen) {
-        document.dispatchEvent(
-          new CustomEvent("tg:event", { detail: { type: "resync_required" } }),
-        );
-      }
+      document.dispatchEvent(
+        new CustomEvent("tg:event", {
+          detail: {
+            type: resyncOnOpen ? "resync_required" : "event_stream_connected",
+          },
+        }),
+      );
     };
 
     source.onmessage = function (e) {
@@ -311,7 +326,7 @@ document.addEventListener("DOMContentLoaded", () => {
         return;
       }
       if (data.type === "account_changed") {
-        source.close();
+        closeEventStream();
         location.reload();
         return;
       }
@@ -327,6 +342,9 @@ document.addEventListener("DOMContentLoaded", () => {
           "chat_list_changed",
           "resync_required",
           "transcript_snapshot",
+          "brief_cooldown",
+          "brief_deletion",
+          "brief_scan_changed",
         ].includes(data.type)
       )
         return;
@@ -348,7 +366,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
         let chatLabel = data.chat_name;
         if (data.topic_name) chatLabel = `${data.topic_name} - ${chatLabel}`;
-        const linkHref = data.link || "#";
+        const linkHref = data.link ? window.TG.accountPath(data.link) : "#";
         const debugJson = isDebug
           ? window.TG.escapeHtml(JSON.stringify(data, null, 2))
           : "";
@@ -371,18 +389,17 @@ document.addEventListener("DOMContentLoaded", () => {
       }
     };
   }
-  connectEvents();
+  if (window.TG_CONFIG.account) connectEvents();
   window.addEventListener("pagehide", () => {
     clearTimeout(reconnectTimer);
-    eventSource?.close();
-    eventSource = null;
+    closeEventStream();
   });
   window.addEventListener("pageshow", (event) => {
-    if (event.persisted) connectEvents(true);
+    if (event.persisted && window.TG_CONFIG.account) connectEvents(true);
   });
 
   document.addEventListener("click", (event) => {
-    const link = event.target.closest("a.back-link");
+    const link = event.target.closest(".sidebar-top a.back-link");
     if (
       !link ||
       event.defaultPrevented ||

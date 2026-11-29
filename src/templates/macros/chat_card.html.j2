@@ -1,4 +1,4 @@
-{% macro render_chat_card(chat, parent_id=none) %}
+{% macro render_chat_card(chat, parent_id=none, prefix='', account_label=none) %}
 {# Determine the correct link for the chat or topic #}
 {% set link = "/chat/" ~ chat.id %}
 {% if chat.type.value == 'forum' %}
@@ -9,7 +9,7 @@
 
 <div class="chat-card" data-chat-type="{{ chat.type.value }}" {% if chat.is_pinned
     %}data-is-pinned="true" {% endif %}>
-    <a href="{{ link }}" class="chat-card-link">
+    <a href="{{ prefix }}{{ link }}" class="chat-card-link">
     <div class="chat-content">
         {# --- Avatar/Icon --- #}
         {% if chat.type.value == 'topic' %}
@@ -21,7 +21,7 @@
             {% endif %}
         </div>
         {% elif chat.image_url %}
-        <img src="{{ chat.image_url }}" class="avatar" alt="Avatar" loading="lazy">
+        <img src="{{ prefix }}{{ chat.image_url }}" class="avatar" alt="" loading="lazy">
         {% else %}
         <div class="avatar">{{ chat.name[0] | upper }}</div>
         {% endif %}
@@ -38,6 +38,7 @@
                 {% endif %}
             </div>
 
+            {% if account_label %}<div class="chat-account">{{ account_label }}</div>{% endif %}
             <div class="preview">
                 {{ chat.last_message_preview or 'No messages' }}
             </div>
@@ -53,7 +54,7 @@
     </div>
     {% endif %}
     </a>
-    {% if chat.unread_count > 0 %}
+    {% if chat.unread_count > 0 and account_label is none %}
     <button type="button" class="mark-read-btn" data-chat-id="{{ parent_id if chat.type.value == 'topic' else chat.id }}"
         data-topic-id="{{ chat.id if chat.type.value == 'topic' else '' }}" title="Mark as Read">
         mark read

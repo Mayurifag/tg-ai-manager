@@ -15,7 +15,7 @@ from telethon.tl.types import DocumentAttributeFilename
 from werkzeug.http import dump_options_header
 from werkzeug.utils import secure_filename
 
-from src.container import _get_tg_adapter, get_chat_interactor
+from src.container import _get_tg_adapter, account_path, get_chat_interactor
 from src.adapters.telegram.media import MediaBusy, MediaTooLarge
 
 media_bp = Blueprint("media", __name__)
@@ -48,7 +48,9 @@ async def _media_response(chat_id: int, msg_id: int, size_type: str):
         abort(404)
     if content.data is None:
         response = redirect(
-            url_for("media.stream_document", chat_id=chat_id, msg_id=msg_id)
+            account_path(
+                url_for("media.stream_document", chat_id=chat_id, msg_id=msg_id)
+            )
         )
     else:
         response = await make_response(content.data)

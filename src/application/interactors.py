@@ -170,7 +170,7 @@ class ChatInteractor:
                 del self._chat_snapshots[key]
 
         if snapshot is None:
-            chats = await self._get_chat_list(
+            chats = await self.get_chat_list(
                 refresh=refresh, check_current=check_current
             )
             raise_if_task_stopped()
@@ -197,7 +197,7 @@ class ChatInteractor:
             self._queue_prefetch(page_chats)
         return ChatPage(page_chats, snapshot, end if end < len(chats) else None)
 
-    async def _get_chat_list(
+    async def get_chat_list(
         self,
         refresh: bool = False,
         *,

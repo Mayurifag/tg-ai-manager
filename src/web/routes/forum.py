@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 
 from quart import Blueprint, abort, current_app, render_template, request
-from src.container import get_chat_interactor
+from src.container import _get_tg_adapter, account_path, get_chat_interactor
 from src.domain.errors import AccountChanged
 from src.domain.models import ForumTopicCursor
 from src.infrastructure.tasks import gather_owned
@@ -40,7 +40,7 @@ async def forum_view(chat_id: int):
 
     def check() -> None:
         interactor._ensure_repository_current(repository)
-        if current_app.tg_adapter is not repository:
+        if _get_tg_adapter() is not repository:
             raise AccountChanged()
 
     async def load_chat():
@@ -87,7 +87,7 @@ async def api_get_topic_card(chat_id: int, topic_id: int):
 
     def check() -> None:
         interactor._ensure_repository_current(repository)
-        if current_app.tg_adapter is not repository:
+        if _get_tg_adapter() is not repository:
             raise AccountChanged()
 
     check()
@@ -96,6 +96,8 @@ async def api_get_topic_card(chat_id: int, topic_id: int):
     if not topic:
         return "Topic not found", 404
     template = current_app.jinja_env.get_template("forum/topic_card_partial.html.j2")
-    result = await template.render_async(topic=topic, parent_id=chat_id)
+    result = await template.render_async(
+        topic=topic, parent_id=chat_id, account_path_prefix=account_path("")
+    )
     check()
     return result

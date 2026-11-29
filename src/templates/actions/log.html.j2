@@ -3,7 +3,7 @@
 {% block title %}Action Logs{% endblock %}
 
 {% block sidebar_back %}
-<a href="/" class="back-link">← Back to Chats</a>
+<a href="{{ account_path_prefix }}/" class="back-link">← Back to Chats</a>
 {% endblock %}
 
 {% block content %}
@@ -105,11 +105,11 @@
                 </td>
                 <td>
                     {% if log.link %}
-                    <a href="{{ log.link }}" class="log-chat-link">
+                    <a href="{{ account_path_prefix }}{{ log.link }}" class="log-chat-link">
                         {{ log.chat_name }}
                     </a>
                     {% else %}
-                    <a href="/chat/{{ log.chat_id }}" class="log-chat-link">
+                    <a href="{{ account_path_prefix }}/chat/{{ log.chat_id }}" class="log-chat-link">
                         {{ log.chat_name }}
                     </a>
                     {% endif %}

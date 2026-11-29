@@ -1,15 +1,17 @@
 from urllib.parse import urlsplit
 
-from quart import Quart, jsonify, redirect, request, url_for
+from quart import Quart, abort, jsonify, redirect, request
 
-from src.container import _get_tg_adapter
+from src.container import _get_tg_adapter, account_path
 from src.domain.errors import AccountChanged, TelegramUnavailable
 from src.infrastructure.logging import get_logger
 from src.infrastructure.security import SecretStorageError
 from src.requests import BadRequest, require_int
 from src.rules.ports import InvalidRuleConfiguration
 from src.web.requests import require_account_token
+from src.web.routes.accounts import accounts_bp
 from src.web.routes.auth import auth_bp
+from src.web.routes.brief import brief_bp
 from src.web.routes.chat import chat_bp
 from src.web.routes.forum import forum_bp
 from src.web.routes.health import health_bp
@@ -22,14 +24,42 @@ logger = get_logger(__name__)
 
 
 def register_routes(app: Quart):
-    app.register_blueprint(auth_bp)
-    app.register_blueprint(chat_bp)
-    app.register_blueprint(forum_bp)
-    app.register_blueprint(media_bp)
-    app.register_blueprint(events_bp)
-    app.register_blueprint(settings_bp)
-    app.register_blueprint(stickers_bp)
+    app.register_blueprint(accounts_bp)
+    for bp in (
+        auth_bp,
+        chat_bp,
+        brief_bp,
+        forum_bp,
+        media_bp,
+        events_bp,
+        settings_bp,
+        stickers_bp,
+    ):
+        app.register_blueprint(bp)
+        app.register_blueprint(
+            bp,
+            name_prefix="account",
+            url_prefix="/accounts/<int:account_id>" + (bp.url_prefix or ""),
+        )
     app.register_blueprint(health_bp)
+
+    @app.url_value_preprocessor
+    def select_account(endpoint, values):
+        if values and "account_id" in values:
+            account = app.accounts.get(values.pop("account_id"))
+            if account is None or not request.path.startswith(
+                f"/accounts/{account.account_id}/"
+            ):
+                abort(404)
+            request._account_scope = account
+
+    def request_path():
+        scope = getattr(request, "_account_scope", None)
+        return (
+            request.path
+            if scope is None
+            else request.path.removeprefix(f"/accounts/{scope.account_id}")
+        )
 
     @app.errorhandler(SecretStorageError)
     async def credential_storage_unavailable(_error):
@@ -37,7 +67,7 @@ def register_routes(app: Quart):
         # default unhandled-error log would include the full traceback.
         logger.error("credential_storage_unavailable")
         message = "Credential storage is unavailable. No change was confirmed."
-        if request.path.startswith("/api/"):
+        if request_path().startswith("/api/"):
             return jsonify({"error": message}), 503
         return message, 503
 
@@ -45,7 +75,7 @@ def register_routes(app: Quart):
     async def telegram_unavailable(error):
         status = 429 if error.retry_after is not None else 503
         message = "Telegram is temporarily unavailable. Try again later."
-        if request.path.startswith("/api/"):
+        if request_path().startswith("/api/"):
             response = jsonify({"error": message})
         else:
             response = app.response_class(message, mimetype="text/plain")
@@ -57,7 +87,7 @@ def register_routes(app: Quart):
     @app.errorhandler(AccountChanged)
     async def account_changed(_error):
         message = "The Telegram account changed. Reload and try again."
-        if request.path.startswith("/api/"):
+        if request_path().startswith("/api/"):
             return jsonify({"error": message}), 409
         return message, 409
 
@@ -67,25 +97,25 @@ def register_routes(app: Quart):
         rule_id = error.rule_id
         if type(rule_id) is int and rule_id > 0:
             message = f"Stored rule {rule_id} has invalid configuration."
-        if request.path.startswith("/api/"):
+        if request_path().startswith("/api/"):
             return jsonify({"error": message, "rule_id": rule_id}), 503
         return message, 503
 
     @app.errorhandler(400)
     async def invalid_http_request(error):
-        if request.path.startswith("/api/"):
+        if request_path().startswith("/api/"):
             return jsonify({"error": "Invalid request"}), 400
         return error
 
     @app.errorhandler(408)
     async def request_timed_out(error):
-        if request.path.startswith("/api/"):
+        if request_path().startswith("/api/"):
             return jsonify({"error": "Request body timed out"}), 408
         return error
 
     @app.errorhandler(413)
     async def request_too_large(error):
-        if request.path.startswith("/api/"):
+        if request_path().startswith("/api/"):
             return jsonify({"error": "Request body is too large"}), 413
         return error
 
@@ -135,23 +165,36 @@ def register_routes(app: Quart):
 
     @app.before_request
     async def login_required():
+        path = request_path()
         if (
-            request.path.startswith("/static")
-            or request.path.startswith("/api/auth")
-            or request.path == "/login"
-            or request.path == "/api/health"
-            or request.path == "/api/live"
-            or request.path == "/api/rules/export"
-            or request.path == "/api/settings/reset"
+            request.blueprint == "accounts"
+            or path.startswith("/static/")
+            or path.startswith("/api/auth/")
+            or path
+            in {
+                "/login",
+                "/api/health",
+                "/api/live",
+                "/api/rules/export",
+                "/api/settings/reset",
+            }
+            or request.endpoint is None
         ):
             return
 
         adapter = _get_tg_adapter()
         # If not connected, force login
         if not adapter or not adapter.is_connected():
-            if request.path.startswith("/api/"):
+            if path.startswith("/api/"):
                 return jsonify({"error": "Telegram account is not connected"}), 503
-            return redirect(url_for("auth.login_page"))
+            if (
+                path == "/"
+                and not getattr(request, "_account_scope", None)
+                and app.saved_account_labels
+                and app.account_id not in app.saved_account_labels
+            ):
+                return redirect("/accounts/all")
+            return redirect(account_path("/login"))
         request._account_adapter = adapter
 
     @app.before_request
@@ -165,7 +208,7 @@ def register_routes(app: Quart):
                 if key in {"doc_id", "rule_id"} and value <= 0:
                     raise BadRequest(f"{key} must be positive")
         except BadRequest as error:
-            if request.path.startswith("/api/"):
+            if request_path().startswith("/api/"):
                 return jsonify({"error": str(error)}), 400
             return str(error), 400
 
@@ -178,7 +221,12 @@ def register_routes(app: Quart):
             # Login and reset own the lifecycle lock themselves.
             return
         require_account_token(adapter)
-        if request.endpoint == "settings.api_debug_process":
+        if request.endpoint.removeprefix("account.") in {
+            "settings.api_debug_process",
+            "brief.suggest_replies",
+            "brief.save_profile",
+            "brief.scan",
+        }:
             return
         # Receive the body before taking the lock so a slow client cannot
         # hold up account retirement while uploading a request.
@@ -192,6 +240,7 @@ def register_routes(app: Quart):
     async def discard_retired_account_response(response):
         adapter = getattr(request, "_account_adapter", None)
         login_check = getattr(request, "_login_page_check", None)
+        combined_snapshot = getattr(request, "_combined_account_snapshot", None)
         if login_check is not None:
             try:
                 login_check()
@@ -199,8 +248,21 @@ def register_routes(app: Quart):
                 pass
             else:
                 return response
+        elif combined_snapshot is not None:
+            labels, accounts = combined_snapshot
+            if labels == app.saved_account_labels and all(
+                (app if account_id == app.account_id else app.accounts.get(account_id))
+                is account
+                and account.tg_adapter is snapshot_adapter
+                and getattr(snapshot_adapter, "_retired", False) is not True
+                for account_id, account, snapshot_adapter in accounts
+            ):
+                return response
         else:
-            if adapter is None or request.endpoint == "events.event_stream":
+            if (
+                adapter is None
+                or request.endpoint.removeprefix("account.") == "events.event_stream"
+            ):
                 return response
             if (
                 _get_tg_adapter() is adapter
@@ -215,7 +277,7 @@ def register_routes(app: Quart):
             async with body:
                 pass
         message = "The Telegram account changed. Reload and try again."
-        if request.path.startswith("/api/"):
+        if request_path().startswith("/api/"):
             replacement = jsonify({"error": message})
             replacement.status_code = 409
             return replacement

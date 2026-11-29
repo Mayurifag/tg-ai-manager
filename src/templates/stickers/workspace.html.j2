@@ -3,7 +3,7 @@
 {% block head_extra %}
 <link rel="stylesheet" href="/static/css/stickers.css?t={{ 'static/css/stickers.css' | file_mtime }}">
 {% endblock %}
-{% block sidebar_back %}<a class="back-link" href="/">← Chats</a>{% endblock %}
+{% block sidebar_back %}<a class="back-link" href="{{ account_path_prefix }}/">← Chats</a>{% endblock %}
 {% block content %}
 <div class="stickers" id="stickers">
     <header class="st-header">

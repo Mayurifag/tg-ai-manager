@@ -11,13 +11,14 @@ Messages
 {% block head_extra %}
 <link rel="stylesheet" href="/static/css/chat_styles.css?t={{ 'static/css/chat_styles.css' | file_mtime }}">
 <link rel="stylesheet" href="/static/css/post.css?t={{ 'static/css/post.css' | file_mtime }}">
+{% if brief_enabled %}<link rel="stylesheet" href="/static/css/brief.css?t={{ 'static/css/brief.css' | file_mtime }}">{% endif %}
 {% endblock %}
 
 {% block sidebar_back %}
 {% if topic_id %}
-<a href="/forum/{{ chat_id }}" class="back-link">← Back to Topics</a>
+<a href="{{ account_path_prefix }}/forum/{{ chat_id }}" class="back-link">← Back to Topics</a>
 {% else %}
-<a href="/" class="back-link">← Back to Chats</a>
+<a href="{{ account_path_prefix }}/" class="back-link">← Back to Chats</a>
 {% endif %}
 {% endblock %}
 
@@ -25,7 +26,7 @@ Messages
 {% if chat %}
 <div class="chat-profile">
     {% if chat.image_url %}
-    <img src="{{ chat.image_url }}" alt="" class="chat-profile-avatar">
+    <img src="{{ account_path_prefix }}{{ chat.image_url }}" alt="" class="chat-profile-avatar">
     {% else %}
     <div class="chat-profile-avatar chat-profile-placeholder">
         {{ chat.name[0] | upper }}
@@ -76,12 +77,14 @@ Messages
 {% endblock %}
 
 {% block content %}
+{% if brief_enabled %}<button type="button" id="brief-toggle" class="brief-button" aria-controls="private-brief" aria-expanded="false">Brief</button>{% endif %}
 <div id="loading-indicator" class="history-status" role="status" aria-live="polite" hidden>Loading older messages…</div>
 <div class="messages-container" id="messages-container">
     {% include "chat/transcript.html.j2" %}
 </div>
 
 <div id="toast" role="status" aria-live="polite"></div>
+{% if brief_enabled %}{% include "chat/brief_source.html.j2" %}{% endif %}
 
 <dialog id="autoreact-modal" class="modal-overlay" aria-labelledby="autoreact-title">
     <div class="modal-content">
@@ -148,4 +151,5 @@ Messages
     };
 </script>
 <script src="/static/js/chat.js?t={{ 'static/js/chat.js' | file_mtime }}"></script>
+{% if brief_enabled %}<script src="/static/js/brief.js?t={{ 'static/js/brief.js' | file_mtime }}"></script>{% endif %}
 {% endblock %}

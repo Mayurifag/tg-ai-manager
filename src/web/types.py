@@ -3,11 +3,14 @@ import asyncio
 
 from src.adapters.telegram.client import TelethonAdapter
 from src.application.interactors import ChatInteractor
+from src.brief.scan import BriefScans
+from src.brief.store import BriefStore
 from src.domain.ports import ActionRepository, EventRepository
 from src.infrastructure.event_bus import EventBus
 from src.infrastructure.tasks import BackgroundTasks
 from src.rules.service import RuleService
 from src.users.ports import UserRepository
+from src.web.account_runtime import AccountRuntime
 from src.web.requests import ValidatedJSONProvider, ValidatedRequest
 from src.web.events import EventBroadcaster
 
@@ -84,9 +87,17 @@ class TypedQuart(Quart):
             self._shutdown_inflight = None
 
     tg_adapter: TelethonAdapter
+    account_id: int
+    accounts: dict[int, AccountRuntime]
+    saved_account_labels: dict[int, str | None]
+    pending_account_id: int | None
     action_repo: ActionRepository
     event_repo: EventRepository
     user_repo: UserRepository
+    brief_store: BriefStore
+    brief_scans: BriefScans
+    brief_ai_lock: asyncio.Lock
+    brief_ai_retry: dict[int, float]
     rule_service: RuleService
     chat_interactor: ChatInteractor
     event_bus: EventBus

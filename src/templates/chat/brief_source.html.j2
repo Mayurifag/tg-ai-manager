@@ -1,0 +1,19 @@
+<dialog id="brief-source" aria-labelledby="brief-source-heading">
+    <div class="brief-header">
+        <h2 id="brief-source-heading">Source message</h2>
+        <form method="dialog"><button class="brief-button">Close</button></form>
+    </div>
+    <p id="brief-source-status" role="status"></p>
+    <div id="brief-source-current" class="brief-source-current" hidden>
+        <h3>Current message</h3>
+        <p id="brief-source-meta"></p>
+        <div id="brief-source-text"></div>
+    </div>
+    <button type="button" id="brief-source-jump" class="brief-button" hidden>Show in transcript</button>
+    <div id="brief-source-saved" hidden>
+        <h3>Saved quote</h3>
+        <p>This snapshot may differ from the current message.</p>
+        <blockquote id="brief-source-quote"></blockquote>
+        <time id="brief-source-date"></time>
+    </div>
+</dialog>

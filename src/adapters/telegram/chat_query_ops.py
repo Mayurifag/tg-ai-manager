@@ -8,6 +8,7 @@ from telethon import errors, types, utils
 from telethon.tl.functions.messages import GetPeerDialogsRequest
 from telethon.tl.types import InputDialogPeer
 
+from src.adapters.telegram.brief_history import is_human_private
 from src.adapters.telethon_mappers import (
     format_message_preview,
     get_message_action_text,
@@ -85,6 +86,7 @@ class ChatQueryOps:
                     is_pinned=d.pinned,
                     last_message_id=getattr(msg, "id", None),
                     last_message_date=getattr(msg, "date", None),
+                    is_human_private=is_human_private(d.entity),
                 )
             )
         raise_if_task_stopped()
@@ -366,6 +368,7 @@ class ChatQueryOps:
                 is_pinned=dialog.pinned,
                 last_message_id=dialog.top_message or None,
                 last_message_date=getattr(latest_msg, "date", None),
+                is_human_private=is_human_private(entity),
             )
         except AccountChanged:
             raise

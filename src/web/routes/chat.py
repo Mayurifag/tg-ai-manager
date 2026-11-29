@@ -9,6 +9,8 @@ from src.application.interactors import (
 )
 from src.domain.errors import AccountChanged, LogUnavailable, ReactionBlocked
 from src.container import (
+    _get_tg_adapter,
+    account_path,
     get_chat_interactor,
     get_rule_service,
 )
@@ -47,7 +49,7 @@ async def _chat_list_page(
 
     def check() -> None:
         interactor._ensure_repository_current(repository)
-        if current_app.tg_adapter is not repository:
+        if _get_tg_adapter() is not repository:
             raise AccountChanged()
 
     check()
@@ -66,7 +68,9 @@ async def _chat_list_page(
     check()
     if fragment:
         template = current_app.jinja_env.get_template("partials/chat_cards.html.j2")
-        html = await template.render_async(chats=page.chats)
+        html = await template.render_async(
+            chats=page.chats, account_path_prefix=account_path("")
+        )
         check()
         return jsonify(
             {"html": html, "snapshot": page.snapshot, "next_offset": page.next_offset}
@@ -122,7 +126,7 @@ async def actions_view():
 
     def check() -> None:
         interactor._ensure_repository_current(repository)
-        if current_app.tg_adapter is not repository:
+        if _get_tg_adapter() is not repository:
             raise AccountChanged()
 
     async def load_actions():
@@ -171,7 +175,7 @@ async def _chat_page(chat_id: int, topic_id: int | None):
 
     def check() -> None:
         interactor._ensure_repository_current(repository)
-        if current_app.tg_adapter is not repository:
+        if _get_tg_adapter() is not repository:
             raise AccountChanged()
 
     async def load_chat():
@@ -199,12 +203,20 @@ async def _chat_page(chat_id: int, topic_id: int | None):
     if react_rule:
         autoreact_status = "some" if react_rule.config.get("target_users") else "all"
 
+    account_id = getattr(repository, "verified_account_id", None)
+    brief_enabled = (
+        topic_id is None
+        and chat.is_human_private
+        and account_id is not None
+        and chat_id != account_id
+    )
     result = await render_template(
         "chat/chat.html.j2",
         messages=messages,
         chat=chat,
         chat_id=chat_id,
         topic_id=topic_id,
+        brief_enabled=brief_enabled,
         transcript_revision=transcript_revision,
         autoread_enabled=bool(autoread_rule),
         ai_autoread_enabled=bool(ai_autoread_rule),
@@ -245,7 +257,7 @@ async def api_chat_history(chat_id: int):
 
     def check() -> None:
         interactor._ensure_repository_current(repository)
-        if current_app.tg_adapter is not repository:
+        if _get_tg_adapter() is not repository:
             raise AccountChanged()
 
     check()
@@ -293,7 +305,7 @@ async def api_get_chat_card(chat_id: int):
 
     def check() -> None:
         interactor._ensure_repository_current(repository)
-        if current_app.tg_adapter is not repository:
+        if _get_tg_adapter() is not repository:
             raise AccountChanged()
 
     check()
@@ -302,7 +314,9 @@ async def api_get_chat_card(chat_id: int):
     if not chat:
         return "Chat not found", 404
     template = current_app.jinja_env.get_template("partials/chat_card_wrapper.html.j2")
-    result = await template.render_async(chat=chat)
+    result = await template.render_async(
+        chat=chat, account_path_prefix=account_path("")
+    )
     check()
     return result
 

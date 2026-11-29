@@ -15,7 +15,7 @@ async function request(path, body, signal) {
     });
     Object.assign(options, { method: "POST", body: JSON.stringify(body) });
   }
-  const response = await fetch(`/api/stickers/${path}`, options);
+  const response = await window.TG.fetch(`/api/stickers/${path}`, options);
   if (!response.ok) {
     const error = await response.json().catch(() => ({}));
     throw new RequestError(response.status, error?.error);

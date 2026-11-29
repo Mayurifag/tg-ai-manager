@@ -57,7 +57,7 @@ async function fetchTopic(topicId, state) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), TOPIC_REQUEST_TIMEOUT);
   try {
-    const response = await fetch(
+    const response = await window.TG.fetch(
       `/api/forum/${forumConfig.chatId}/topic/${topicId}/card`,
       { signal: controller.signal },
     );
@@ -114,14 +114,17 @@ if (readForumBtn) {
     readForumBtn.disabled = true;
 
     try {
-      const response = await fetch(`/api/chat/${forumConfig.chatId}/read`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          ...window.TG.mutationHeaders,
+      const response = await window.TG.fetch(
+        `/api/chat/${forumConfig.chatId}/read`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...window.TG.mutationHeaders,
+          },
+          body: JSON.stringify({}),
         },
-        body: JSON.stringify({}),
-      });
+      );
       if (
         !response.ok ||
         !response.headers.get("content-type")?.includes("application/json")
@@ -155,7 +158,7 @@ topicList.addEventListener("click", async (e) => {
     btn.disabled = true;
 
     try {
-      const response = await fetch(`/api/chat/${chatId}/read`, {
+      const response = await window.TG.fetch(`/api/chat/${chatId}/read`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",

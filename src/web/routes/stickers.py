@@ -15,7 +15,7 @@ from quart import (
 from src.adapters.telegram.media import MediaBusy, MediaTooLarge
 from src.adapters.telegram.sticker_catalog import LISTS
 from src.adapters.telegram.sticker_rpc import StickerError
-from src.container import _get_tg_adapter
+from src.container import _get_tg_adapter, account_path
 from src.domain.errors import AccountChanged
 from src.web.requests import require_account_token
 
@@ -26,7 +26,7 @@ SLUG = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}")
 
 def workspace():
     adapter = _get_tg_adapter()
-    if request.path.startswith("/api/"):
+    if request.path.startswith(account_path("/api/")):
         require_account_token(adapter)
     service = adapter.stickers
     service.check()

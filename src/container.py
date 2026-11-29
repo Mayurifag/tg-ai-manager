@@ -6,7 +6,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Optional, cast
 
-from quart import current_app
+from quart import current_app, has_request_context, request
 
 from src.adapters.telegram import TelethonAdapter
 from src.application.interactors import ChatInteractor
@@ -29,12 +29,29 @@ def _app() -> TypedQuart:
     return cast("TypedQuart", current_app._get_current_object())  # noqa: SLF001
 
 
+def get_account():
+    if has_request_context():
+        account = getattr(request, "_account_scope", None)
+        if account is not None:
+            return account
+    return _app()
+
+
+def account_prefix(account_id: int) -> str:
+    return f"/accounts/{account_id}" if account_id != 1 else ""
+
+
+def account_path(path: str) -> str:
+    return account_prefix(get_account().account_id) + path
+
+
 @contextmanager
 def account_transition() -> Iterator[None]:
     """Invalidate login-page snapshots throughout an account transition."""
-    app = _app()
+    app = get_account()
     app._account_transition_revision += 1
     app._account_transition_depth += 1
+    app.brief_scans.cancel()
     try:
         yield
     finally:
@@ -42,19 +59,19 @@ def account_transition() -> Iterator[None]:
 
 
 def _get_tg_adapter() -> TelethonAdapter:
-    return _app().tg_adapter
+    return get_account().tg_adapter
 
 
 def get_chat_interactor() -> ChatInteractor:
-    return _app().chat_interactor
+    return get_account().chat_interactor
 
 
 def get_rule_service() -> RuleService:
-    return _app().rule_service
+    return get_account().rule_service
 
 
 def get_action_repo() -> ActionRepository:
-    return _app().action_repo
+    return get_account().action_repo
 
 
 def get_user_repo() -> UserRepository:
@@ -62,10 +79,10 @@ def get_user_repo() -> UserRepository:
 
 
 def get_event_bus() -> EventBus:
-    return _app().event_bus
+    return get_account().event_bus
 
 
-def bind_adapter_events(app: TypedQuart, adapter: TelethonAdapter) -> None:
+def bind_adapter_events(app, adapter: TelethonAdapter) -> None:
     """Keep an old adapter's delayed events out of a replacement account."""
 
     async def dispatch(event: SystemEvent) -> None:
@@ -83,11 +100,11 @@ async def reload_tg_adapter(session_string: Optional[str] = None) -> None:
 
 
 async def _reload_tg_adapter(session_string: Optional[str]) -> None:
-    app = _app()
+    app = get_account()
 
     def ensure_active() -> None:
         raise_if_task_stopped()
-        if app.shutdown_event.is_set():
+        if _app().shutdown_event.is_set() or app.shutdown_event.is_set():
             raise RuntimeError("Application is shutting down")
 
     ensure_active()

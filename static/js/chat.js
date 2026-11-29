@@ -7,7 +7,7 @@ async function requestOk(url, options) {
   if (options?.method === "POST") {
     options.headers = { ...options.headers, ...window.TG.mutationHeaders };
   }
-  const response = await fetch(url, options);
+  const response = await window.TG.fetch(url, options);
   const isJson = response.headers
     .get("content-type")
     ?.includes("application/json");
@@ -16,6 +16,7 @@ async function requestOk(url, options) {
     const error = new Error(body.error || `HTTP ${response.status}`);
     error.status = response.status;
     error.code = body.code;
+    error.retryAfter = response.headers.get("Retry-After");
     throw error;
   }
   return response;
@@ -370,7 +371,7 @@ function renderUserDisplay() {
 
       let avatarHtml = "";
       if (user && user.avatar_url) {
-        avatarHtml = `<img src="${window.TG.escapeHtml(user.avatar_url)}" alt="" style="width:16px;height:16px;border-radius:50%;margin-right:5px;object-fit:cover;">`;
+        avatarHtml = `<img src="${window.TG.escapeHtml(window.TG.accountPath(user.avatar_url))}" alt="" style="width:16px;height:16px;border-radius:50%;margin-right:5px;object-fit:cover;">`;
       } else {
         const initial = (user ? user.name : "?").charAt(0).toUpperCase();
         avatarHtml = `<div style="width:16px;height:16px;background:#555;border-radius:50%;margin-right:5px;display:flex;align-items:center;justify-content:center;font-size:10px;color:#fff;">${window.TG.escapeHtml(initial)}</div>`;
@@ -403,7 +404,7 @@ function renderUserDropdown() {
 
     let avatar = "";
     if (u.avatar_url) {
-      avatar = `<img src="${window.TG.escapeHtml(u.avatar_url)}" alt="" style="width:24px;height:24px;border-radius:50%;margin-right:10px;object-fit:cover;">`;
+      avatar = `<img src="${window.TG.escapeHtml(window.TG.accountPath(u.avatar_url))}" alt="" style="width:24px;height:24px;border-radius:50%;margin-right:10px;object-fit:cover;">`;
     } else {
       avatar = `<div style="width:24px;height:24px;background:#555;border-radius:50%;margin-right:10px;display:flex;align-items:center;justify-content:center;color:#fff;">${window.TG.escapeHtml(u.name.charAt(0).toUpperCase())}</div>`;
     }
@@ -1100,7 +1101,7 @@ function renderReactions(target, msgId, reactions) {
     const emojiVal = r.custom_emoji_id || r.emoji;
     let innerContent = "";
     if (r.custom_emoji_id) {
-      innerContent = `<img src="/media/custom_emoji/${window.TG.escapeHtml(r.custom_emoji_id)}" alt="" loading="lazy">`;
+      innerContent = `<img src="${window.TG.accountPath("/media/custom_emoji/")}${window.TG.escapeHtml(r.custom_emoji_id)}" alt="" loading="lazy">`;
     } else {
       innerContent = `<span>${window.TG.escapeHtml(r.emoji)}\uFE0F</span>`;
     }

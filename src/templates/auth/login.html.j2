@@ -3,6 +3,7 @@
 
 <head>
     <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="color-scheme" content="dark">
     <title>Login - Telegram Manager</title>
     <link rel="stylesheet" href="/static/css/base.css">
@@ -12,16 +13,19 @@
             display: flex;
             align-items: center;
             justify-content: center;
-            height: 100vh;
+            box-sizing: border-box;
+            min-height: 100dvh;
+            padding: 16px;
             background: #0e0e10;
         }
 
         .login-card {
+            box-sizing: border-box;
             background: #1a1a1c;
             padding: 40px;
             border-radius: 8px;
             border: 1px solid #333;
-            width: 380px;
+            width: min(380px, 100%);
             box-shadow: 0 4px 20px rgba(0, 0, 0, 0.5);
             text-align: center;
         }
@@ -102,12 +106,14 @@
     </style>
 </head>
 
-<body data-account="{{ account_token }}">
+<body data-account="{{ account_token }}" data-prefix="{{ account_path_prefix }}">
     <div class="login-card">
-        <h2>Telegram Login</h2>
+        <h2>{{ 'Reconnect Telegram account' if current_user and current_user.session_string else 'Add Telegram account' }}</h2>
+        {% if account_options %}<a href="/accounts/all">Back to all accounts</a>{% endif %}
         <div class="error" id="error-msg" role="alert"></div>
 
         <div id="qr-step" class="step active">
+            <p>In Telegram, switch to the account you want to sign in with. Open Settings → Devices → Link Desktop Device.</p>
             <div class="qr-placeholder" id="qr-status-text">Generating QR...</div>
             <div id="qrcode"></div>
         </div>
@@ -119,9 +125,11 @@
             <input type="password" id="password" placeholder="Cloud Password" aria-describedby="password-hint-text">
             <button onclick="verifyPassword()">Verify Password</button>
         </div>
-        {% if current_user and current_user.session_string %}
         <div class="error" id="forget-account-error" role="alert"></div>
+        {% if current_user and current_user.session_string %}
         <button id="forget-account" type="button">Forget saved account</button>
+        {% elif account_options %}
+        <button id="forget-account" type="button" data-cancel>Cancel sign-in</button>
         {% endif %}
     </div>
 

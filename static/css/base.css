@@ -109,6 +109,37 @@ img.emoji {
   padding-inline: 0;
 }
 
+.account-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-height: 0;
+  overflow: auto;
+  border-bottom: 1px solid var(--surface-border);
+  padding-bottom: 6px;
+  margin-bottom: 4px;
+}
+
+.account-nav .sidebar-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.account-nav a:focus-visible {
+  outline-offset: -2px;
+}
+
+.account-initial {
+  display: grid;
+  width: 1.5em;
+  height: 1.5em;
+  place-items: center;
+  border-radius: 50%;
+  background: var(--surface-raised);
+}
+
 .right-sidebar {
   right: 0;
   border-left: 1px solid #333;
@@ -580,9 +611,14 @@ button.setting-option {
     flex-wrap: wrap;
     padding-top: 8px;
   }
+  .account-nav {
+    flex-direction: row;
+    flex-wrap: wrap;
+    flex-basis: 100%;
+  }
   .sidebar-collapsed .left-sidebar {
     flex-direction: row;
-    align-items: center;
+    align-items: flex-start;
     gap: 8px;
   }
   .sidebar-collapsed .left-sidebar .sidebar-top {

@@ -1,8 +1,14 @@
 import asyncio
 
-from quart import Blueprint, current_app, jsonify
+from quart import Blueprint, current_app, jsonify, request
 
-from src.container import _get_tg_adapter, get_action_repo, get_event_bus, get_user_repo
+from src.container import (
+    _get_tg_adapter,
+    get_account,
+    get_action_repo,
+    get_event_bus,
+    get_user_repo,
+)
 from src.infrastructure.tasks import run_with_task_deadline
 
 health_bp = Blueprint("health", __name__)
@@ -51,7 +57,7 @@ async def _check_valkey() -> bool:
 async def _check_account(source_session: str | None) -> tuple[bool, bool]:
     try:
         user = await run_with_task_deadline(
-            lambda: get_user_repo().get_user(1),
+            lambda: get_user_repo().get_user(get_account().account_id),
             asyncio.get_running_loop().time() + HEALTH_CHECK_TIMEOUT,
             name="health_account",
         )
@@ -77,6 +83,19 @@ async def liveness():
 
 @health_bp.route("/api/health")
 async def health():
+    if not _get_tg_adapter().is_connected():
+        for account_id in current_app.saved_account_labels:
+            account = current_app.accounts.get(account_id)
+            if account is None:
+                continue
+            if account.tg_adapter.is_connected():
+                request._account_scope = account
+                break
+            if (
+                current_app.account_id not in current_app.saved_account_labels
+                and not hasattr(request, "_account_scope")
+            ):
+                request._account_scope = account
     adapter = _get_tg_adapter()
     account_state = _adapter_account_state(adapter)
     bus = get_event_bus()
@@ -107,6 +126,7 @@ async def health():
         adapter = current_adapter
         account_state = current_state
 
+    request._account_adapter = adapter
     client_exists = adapter.client is not None
     connected = bool(adapter.is_connected())
     _, has_login_attempt, login_finalized = account_state
@@ -124,7 +144,7 @@ async def health():
     queue_running = adapter._write_queue.is_running()
     subscriber_count = len(bus._subscribers)
 
-    sse_clients = current_app.events.client_count
+    sse_clients = get_account().events.client_count
 
     healthy = (
         db_ok

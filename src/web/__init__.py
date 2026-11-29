@@ -2,7 +2,6 @@ import asyncio
 import json
 import os
 import sys
-from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack
 
 # Alembic Imports
@@ -12,11 +11,10 @@ from jinja2 import select_autoescape
 from src.web.types import TypedQuart
 
 from src.adapters.telegram import TelethonAdapter
-from src.adapters.valkey_repo import ValkeyActionRepository, ValkeyEventRepository
-from src.application.interactors import ChatInteractor
+from src.brief.scan import BriefScans
+from src.brief.store import BriefStore
 from src.config import get_settings
-from src.container import bind_adapter_events
-from src.infrastructure.event_bus import EventBus
+from src.container import account_prefix, get_account
 from src.infrastructure.html import html_to_text
 from src.infrastructure.logging import (
     configure_logging,
@@ -26,62 +24,24 @@ from src.infrastructure.logging import (
 from src.infrastructure.security import SecretStorageError
 from src.domain.errors import AccountChanged, LogUnavailable
 from src.infrastructure.tasks import (
-    BackgroundTasks,
     raise_if_task_stopped,
     run_with_task_deadline,
 )
 from src.jinja_filters import file_mtime_filter
-from src.rules.service import RuleService
-from src.rules.sqlite_repo import SqliteRuleRepository
 from src.users.sqlite_repo import SqliteUserRepository
-from src.infrastructure.maintenance import (
-    job_background_maintenance,
-    job_telegram_recovery,
+from src.web.account_runtime import (
+    AccountRuntime,
+    cleanup_resource as _cleanup_resource,
+    configure_account,
+    start_account_jobs,
 )
 from src.web.routes import register_routes
+from src.web.routes.accounts import account_options
 from src.web.serializers import json_serializer
 from src.web.events import EventBroadcaster
 
 logger = get_logger(__name__)
-# shortcut: allow three seconds per cooperative resource close; revisit if
-# normal cleanup routinely takes longer.
-RESOURCE_CLOSE_TIMEOUT = 3.0
 TEMPLATE_EVENT_HISTORY_TIMEOUT = 2.0
-EVENT_PERSISTENCE_TIMEOUT = 2.0
-
-
-async def _cleanup_resource(
-    component: str,
-    close: Callable[[], Awaitable[None]],
-    *,
-    timeout: float = RESOURCE_CLOSE_TIMEOUT,
-) -> None:
-    def log_error(error: Exception) -> None:
-        logger.error(
-            "resource_cleanup_failed",
-            component=component,
-            category=type(error).__name__,
-        )
-
-    async def close_resource() -> None:
-        try:
-            async with asyncio.timeout(timeout):
-                await close()
-        except Exception as error:
-            log_error(error)
-
-    try:
-        # The resource can suppress and clear its own cancellation. Preserve
-        # the owner's cancellation while still joining the close before the
-        # next resource is unwound.
-        await run_with_task_deadline(
-            close_resource,
-            None,
-            name=f"cleanup_{component}",
-            allow_pending_cancellation=True,
-        )
-    except Exception as error:
-        log_error(error)
 
 
 def run_migrations(root_path: str):
@@ -138,6 +98,10 @@ def create_app() -> TypedQuart:
 
     app = TypedQuart(__name__, root_path=root_path, template_folder="src/templates")
     configure_web_logger(app.logger)
+    app.account_id = 1
+    app.accounts = {}
+    app.saved_account_labels = {}
+    app.pending_account_id = None
     app.login_lock = asyncio.Lock()
     app._account_transition_revision = 0
     app._account_transition_depth = 0
@@ -148,6 +112,9 @@ def create_app() -> TypedQuart:
     app._shutdown_started = False
     app._shutdown_inflight = None
     app.events = EventBroadcaster()
+    app.brief_scans = BriefScans()
+    app.brief_ai_lock = asyncio.Lock()
+    app.brief_ai_retry = {}
     app.shutdown_event = asyncio.Event()
     # Quart's default recognizes .html, but not the project's .html.j2 files.
     app.jinja_env.autoescape = select_autoescape(
@@ -181,41 +148,27 @@ def create_app() -> TypedQuart:
         tg_adapter = None
         async with AsyncExitStack() as cleanup:
             try:
-                action_repo = ValkeyActionRepository(settings.VALKEY_URL)
-                cleanup.push_async_callback(
-                    _cleanup_resource, "action_repo", action_repo.close
-                )
-                event_repo = ValkeyEventRepository(settings.VALKEY_URL)
-                cleanup.push_async_callback(
-                    _cleanup_resource, "event_repo", event_repo.close
-                )
                 user_repo = SqliteUserRepository(db_path=settings.DB_PATH)
-
+                app.user_repo = user_repo
+                app.brief_store = BriefStore(db_path=settings.DB_PATH)
                 tg_adapter, saved_user = await _build_tg_adapter(settings, user_repo)
                 cleanup.push_async_callback(
                     _cleanup_resource, "telegram", tg_adapter.disconnect
                 )
                 ensure_startup_active()
-
-                rule_repo = SqliteRuleRepository(db_path=settings.DB_PATH)
-                rule_service = RuleService(
-                    rule_repo, action_repo, tg_adapter, user_repo
+                configure_account(app, app, tg_adapter)
+                cleanup.push_async_callback(
+                    _cleanup_resource, "action_repo", app.action_repo.close
+                )
+                cleanup.push_async_callback(
+                    _cleanup_resource, "event_repo", app.event_repo.close
                 )
                 cleanup.push_async_callback(
                     _cleanup_resource,
                     "ai_clients",
-                    rule_service.retire_account,
+                    app.rule_service.retire_account,
                     timeout=4,
                 )
-                interactor = ChatInteractor(tg_adapter, action_repo, event_repo)
-
-                app.tg_adapter = tg_adapter
-                app.action_repo = action_repo
-                app.event_repo = event_repo
-                app.user_repo = user_repo
-                app.rule_service = rule_service
-                app.chat_interactor = interactor
-                app.managed_tasks = BackgroundTasks(logger)
                 cleanup.push_async_callback(
                     _cleanup_resource,
                     "background_tasks",
@@ -223,41 +176,26 @@ def create_app() -> TypedQuart:
                     timeout=4,
                 )
 
-                # Present arrival data before optional AI and persistence work.
-                bus = EventBus()
-                bus.subscribe(interactor.handle_event)
+                app.saved_account_labels = dict(await user_repo.list_accounts())
+                for account_id in app.saved_account_labels:
+                    if account_id == app.account_id:
+                        continue
+                    user = await user_repo.get_user(account_id)
+                    account = AccountRuntime(app, account_id, user)
+                    app.accounts[account_id] = account
+                    cleanup.push_async_callback(account.close)
 
-                async def _broadcast(event):
-                    async with app.app_context():
-                        await app.events.broadcast(event)
+                async def connect_accounts():
+                    async with asyncio.TaskGroup() as group:
+                        if saved_user and saved_user.session_string:
+                            group.create_task(app.chat_interactor.initialize())
+                        for account in app.accounts.values():
+                            group.create_task(account.chat_interactor.initialize())
 
-                bus.subscribe(_broadcast)
-
-                async def _persist_event(event):
-                    # These raw updates refresh views without creating new
-                    # retained history for profile changes or remote reads.
-                    if event.type in {"profile_updated", "chat_list_changed"} or (
-                        event.type == "read" and event.read_origin == "remote"
-                    ):
-                        return
-                    deadline = (
-                        asyncio.get_running_loop().time() + EVENT_PERSISTENCE_TIMEOUT
-                    )
-                    await run_with_task_deadline(
-                        lambda: event_repo.add_event(event),
-                        deadline,
-                        name="event_history_write",
-                    )
-
-                # Persist arrival state before automation can mutate the event.
-                bus.subscribe(_persist_event)
-                bus.subscribe(rule_service.handle_new_message_event)
-                app.event_bus = bus
-
-                # Register before connecting so initial updates cannot miss the bus.
-                bind_adapter_events(app, tg_adapter)
                 await run_with_task_deadline(
-                    interactor.initialize, None, name="startup_telegram_connect"
+                    connect_accounts,
+                    None,
+                    name="startup_telegram_connect",
                 )
                 ensure_startup_active()
                 if (
@@ -272,26 +210,10 @@ def create_app() -> TypedQuart:
                     )
 
                 ensure_startup_active()
-                app.managed_tasks.create(
-                    rule_service.run_startup_scan(tg_adapter), "startup_scan"
-                )
-                app.managed_tasks.create(
-                    interactor.run_prefetch_workers(), "chat_prefetch"
-                )
-                app.managed_tasks.create(
-                    job_telegram_recovery(rule_service, user_repo, app.shutdown_event),
-                    "telegram_recovery",
-                )
-                app.managed_tasks.create(
-                    job_background_maintenance(
-                        action_repo=action_repo,
-                        event_repo=event_repo,
-                        interactor=interactor,
-                        user_repo=user_repo,
-                        shutdown_event=app.shutdown_event,
-                    ),
-                    "maintenance",
-                )
+                if saved_user and saved_user.session_string:
+                    start_account_jobs(app)
+                for account in app.accounts.values():
+                    start_account_jobs(account)
             except BaseException:
                 # Shutdown must not interrupt a close already unwinding startup.
                 app._startup_unwinding = True
@@ -314,6 +236,8 @@ def create_app() -> TypedQuart:
         # Unwind every owned resource even if shutdown is cancelled partway
         # through. The original cancellation still propagates after cleanup.
         async with AsyncExitStack() as cleanup:
+            for account in app.accounts.values():
+                cleanup.push_async_callback(account.close)
             for component, repo in (
                 ("event_repo", app.event_repo),
                 ("action_repo", app.action_repo),
@@ -348,8 +272,10 @@ def create_app() -> TypedQuart:
         # Quiesce published work before waiting for an overlapping startup.
         signal_error = None
         adapter = getattr(app, "tg_adapter", None)
-        for signal in ((adapter.retire,) if adapter is not None else ()) + (
+        for signal in (
+            *((adapter.retire,) if adapter is not None else ()),
             app.events.close,
+            *(account.stop for account in app.accounts.values()),
         ):
             try:
                 signal()
@@ -388,10 +314,9 @@ def create_app() -> TypedQuart:
 
     @app.context_processor
     async def inject_globals():
-        from typing import cast
-        from quart import current_app, has_request_context, request
+        from quart import has_request_context, request
 
-        typed_app = cast(TypedQuart, current_app._get_current_object())  # noqa: SLF001
+        typed_app = get_account()
         interactor = typed_app.chat_interactor
         user_repo = typed_app.user_repo
         adapter = (
@@ -431,16 +356,21 @@ def create_app() -> TypedQuart:
                 check()
 
         check()
+        combined = has_request_context() and request.endpoint == "accounts.feed"
         try:
-            user = await user_repo.get_user(1)
+            user = None if combined else await user_repo.get_user(typed_app.account_id)
+            options = account_options(app)
         finally:
             check()
         active = typed_app.tg_adapter
         return {
             "current_user": user,
-            "account_token": active.account_token,
-            "profile_name": active.display_name,
-            "profile_avatar_id": active.profile_avatar_id,
+            "account_token": None if combined else active.account_token,
+            "profile_name": "" if combined else active.display_name,
+            "profile_avatar_id": None if combined else active.profile_avatar_id,
+            "account_path_prefix": account_prefix(typed_app.account_id),
+            "current_account_id": None if combined else typed_app.account_id,
+            "account_options": options,
             "load_debug_events": load_debug_events,
         }
 

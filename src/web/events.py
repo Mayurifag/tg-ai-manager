@@ -29,12 +29,17 @@ class EventBroadcaster:
     """App-owned, bounded subscriptions with explicit overflow recovery."""
 
     def __init__(
-        self, max_clients: int = MAX_EVENT_CLIENTS, queue_size: int = EVENT_QUEUE_SIZE
+        self,
+        max_clients: int = MAX_EVENT_CLIENTS,
+        queue_size: int = EVENT_QUEUE_SIZE,
+        *,
+        prefix: str = "",
     ):
         self._clients: set[Subscription] = set()
         self._max_clients = max_clients
         self._queue_size = queue_size
         self._closed = False
+        self._prefix = prefix
 
     @property
     def client_count(self) -> int:
@@ -73,6 +78,31 @@ class EventBroadcaster:
         while not client.queue.empty():
             client.queue.get_nowait()
         client.queue.put_nowait(RESYNC)
+
+    def _enqueue(self, client: Subscription, data: str) -> None:
+        if not client.stale:
+            try:
+                client.queue.put_nowait(data)
+            except asyncio.QueueFull:
+                self._resync(client)
+
+    def notify_brief_cooldown(self, chat_id: int | None = None) -> None:
+        self._notify_brief('{"type":"brief_cooldown"}', chat_id)
+
+    def notify_brief_scan_changed(self, chat_id: int) -> None:
+        self._notify_brief('{"type":"brief_scan_changed"}', chat_id)
+
+    def notify_brief_deletion(self, chat_id: int, fact_id: int | None) -> None:
+        self._notify_brief(
+            json.dumps({"type": "brief_deletion", "fact_id": fact_id}), chat_id
+        )
+
+    def _notify_brief(self, data: str, chat_id: int | None) -> None:
+        for client in self._clients:
+            if chat_id is None or (
+                client.chat_id == chat_id and client.topic_id is None
+            ):
+                self._enqueue(client, data)
 
     async def broadcast(self, event: SystemEvent) -> None:
         raise_if_task_stopped()
@@ -153,6 +183,7 @@ class EventBroadcaster:
                             messages=[event.message_model],
                             chat_id=event.chat_id,
                             current_user=SimpleNamespace(debug_mode=client.debug),
+                            account_path_prefix=self._prefix,
                         )
                         raise_if_task_stopped()
                     serialized_full[key] = json.dumps(
@@ -161,10 +192,5 @@ class EventBroadcaster:
                 data = serialized_full[key]
             # Rendering may have yielded while account replacement invalidated
             # this subscription. Do not enqueue old-account data after resync.
-            if client.stale:
-                continue
             raise_if_task_stopped()
-            try:
-                client.queue.put_nowait(data)
-            except asyncio.QueueFull:
-                self._resync(client)
+            self._enqueue(client, data)

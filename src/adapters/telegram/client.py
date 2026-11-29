@@ -7,6 +7,7 @@ from telethon.errors import SessionPasswordNeededError
 from telethon.sessions import StringSession
 from telethon.tl.functions.account import GetPasswordRequest
 
+from src.adapters.telegram.brief_history import BriefHistory
 from src.adapters.telegram.chat_query_ops import ChatQueryOps
 from src.adapters.telegram.event_handlers import EventHandlers
 from src.adapters.telegram.forum_ops import ForumOps
@@ -102,6 +103,18 @@ class TelethonAdapter(ChatRepository):
     @property
     def account_token(self) -> str:
         return self.stickers.token
+
+    @property
+    def verified_account_id(self) -> int | None:
+        return self._self_id
+
+    async def open_brief_history(
+        self,
+        chat_id: int,
+        check: Callable[[], None],
+        check_cooldown: Callable[[], Awaitable[None]],
+    ) -> BriefHistory | None:
+        return await BriefHistory.open(self.client, chat_id, check, check_cooldown)
 
     @property
     def display_name(self) -> str:

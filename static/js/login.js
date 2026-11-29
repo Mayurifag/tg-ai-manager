@@ -1,6 +1,7 @@
 let qrPollInterval = null;
 let loginAttemptId = null;
 let accountToken = document.body.dataset.account;
+const accountPrefix = document.body.dataset.prefix;
 
 function hideError() {
   document.getElementById("error-msg").style.display = "none";
@@ -16,7 +17,7 @@ async function generateQR() {
   hideError();
 
   try {
-    const res = await fetch("/api/auth/qr/start", {
+    const res = await fetch(`${accountPrefix}/api/auth/qr/start`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -25,14 +26,16 @@ async function generateQR() {
       },
       body: JSON.stringify({}),
     });
+    accountToken = res.headers.get("X-Account-Token") ?? accountToken;
     const data = await res.json();
 
     if (res.ok) {
       if (data.status === "authorized") {
-        window.location.href = "/";
+        window.location.href = `${accountPrefix}/`;
         return;
       }
 
+      accountToken = data.account_token;
       document.getElementById("qr-status-text").innerText =
         "Scan with your Telegram App";
 
@@ -45,7 +48,6 @@ async function generateQR() {
       });
 
       loginAttemptId = data.attempt_id;
-      accountToken = data.account_token;
       startQRPoll();
     } else {
       showError(data.error || "QR Gen Failed");
@@ -66,7 +68,7 @@ function startQRPoll() {
     polling = true;
     try {
       const res = await fetch(
-        `/api/auth/qr/status?attempt_id=${encodeURIComponent(loginAttemptId)}`,
+        `${accountPrefix}/api/auth/qr/status?attempt_id=${encodeURIComponent(loginAttemptId)}`,
       );
       const data = await res.json();
 
@@ -79,7 +81,7 @@ function startQRPoll() {
       hideError();
       if (data.status === "authorized") {
         clearInterval(qrPollInterval);
-        window.location.href = "/";
+        window.location.href = `${accountPrefix}/`;
       } else if (data.status === "needs_password") {
         clearInterval(qrPollInterval);
         goToPasswordStep();
@@ -108,7 +110,7 @@ async function goToPasswordStep() {
 
   try {
     const res = await fetch(
-      `/api/auth/hint?attempt_id=${encodeURIComponent(loginAttemptId)}`,
+      `${accountPrefix}/api/auth/hint?attempt_id=${encodeURIComponent(loginAttemptId)}`,
     );
     const data = await res.json();
     if (data.hint)
@@ -126,7 +128,7 @@ window.verifyPassword = async function () {
   const password = document.getElementById("password").value;
 
   try {
-    const res = await fetch("/api/auth/2fa", {
+    const res = await fetch(`${accountPrefix}/api/auth/2fa`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -137,7 +139,7 @@ window.verifyPassword = async function () {
     const data = await res.json();
 
     if (res.ok) {
-      window.location.href = "/";
+      window.location.href = `${accountPrefix}/`;
     } else {
       showError(data.error || "Invalid Password");
       btn.disabled = false;
@@ -153,26 +155,34 @@ window.verifyPassword = async function () {
 const forgetAccount = document.getElementById("forget-account");
 if (forgetAccount) {
   forgetAccount.addEventListener("click", async () => {
+    const cancel = forgetAccount.hasAttribute("data-cancel");
     if (
+      !cancel &&
       !confirm(
-        "Forget this saved account and its rules on this manager? This cannot be undone and does not revoke the Telegram session. Existing action and debug logs remain until their normal expiry.",
+        "Forget this saved account and its rules? The manager keeps private chat profiles, facts and saved quotes. Action and debug logs remain until expiry. This cannot be undone and does not revoke the Telegram session.",
       )
     )
       return;
     forgetAccount.disabled = true;
     try {
-      const response = await fetch("/api/settings/reset", {
+      const response = await fetch(`${accountPrefix}/api/settings/reset`, {
         method: "POST",
         headers: {
           "X-Requested-With": "XMLHttpRequest",
           "X-Account-Token": accountToken,
+          "Content-Type": "application/json",
         },
+        body: JSON.stringify({
+          intent: cancel ? "cancel-pending" : "forget-saved",
+        }),
       });
       if (!response.ok) throw new Error("Reset failed");
-      window.location.reload();
+      window.location.href = "/accounts/all";
     } catch (_) {
       showError(
-        "Could not confirm whether the account was forgotten. Refresh and check before retrying.",
+        cancel
+          ? "Could not cancel sign-in. Refresh to check the account."
+          : "Could not confirm whether the account was forgotten. Refresh and check before retrying.",
         "forget-account-error",
       );
       forgetAccount.disabled = false;

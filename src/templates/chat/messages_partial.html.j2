@@ -1,9 +1,10 @@
+{% set media_root = (account_path_prefix | default('')) ~ '/media' %}
 {% macro render_reactions(msg, album_index=none) %}
 <div class="reactions-container" id="reactions-{{ msg.id }}"{% if album_index %} data-album-index="{{ album_index }}"{% endif %}>{% for r in msg.reactions %}
     <button type="button" class="reaction-pill {{ 'chosen' if r.is_chosen else '' }}"
         data-msg-id="{{ msg.id }}" data-emoji="{{ r.custom_emoji_id if r.custom_emoji_id else r.emoji }}"
         aria-pressed="{{ 'true' if r.is_chosen else 'false' }}" aria-label="React {% if album_index %}to album item {{ album_index }} {% endif %}with {{ r.emoji }}">
-        {% if r.custom_emoji_id %}<img src="/media/custom_emoji/{{ r.custom_emoji_id }}" alt="" loading="lazy">
+        {% if r.custom_emoji_id %}<img src="{{ media_root }}/custom_emoji/{{ r.custom_emoji_id }}" alt="" loading="lazy">
         {% else %}<span>{{ r.emoji }}</span>{% endif %}
         <span class="reaction-count">{{ r.count }}</span>
     </button>
@@ -14,12 +15,12 @@
 {% set frame_width, media_width, media_height = msg.media_geometry %}
 <div class="media-preview-frame" style="--media-width: {{ frame_width }}px; --media-ratio: {{ media_width }} / {{ media_height }}">
     {% if msg.is_video %}
-    <video controls playsinline preload="none"{% if msg.is_animation %} muted loop aria-label="GIF"{% endif %} class="message-video" src="/media/stream/{{ chat_id }}/{{ msg.id }}"></video>
+    <video controls playsinline preload="none"{% if msg.is_animation %} muted loop aria-label="GIF"{% endif %} class="message-video" src="{{ media_root }}/stream/{{ chat_id }}/{{ msg.id }}"></video>
     {% elif msg.is_gif %}
-    <img src="/media/stream/{{ chat_id }}/{{ msg.id }}" class="inline-media" loading="lazy" alt="GIF">
+    <img src="{{ media_root }}/stream/{{ chat_id }}/{{ msg.id }}" class="inline-media" loading="lazy" alt="GIF">
     {% else %}
     <button type="button" class="media-image-button" aria-label="Open photo" onclick="openLightbox(this.firstElementChild)">
-        <img src="/media/{{ chat_id }}/{{ msg.id }}" class="inline-media lightbox-trigger" data-full-src="/media/{{ chat_id }}/{{ msg.id }}/full" loading="lazy" alt="Photo">
+        <img src="{{ media_root }}/{{ chat_id }}/{{ msg.id }}" class="inline-media lightbox-trigger" data-full-src="{{ media_root }}/{{ chat_id }}/{{ msg.id }}/full" loading="lazy" alt="Photo">
     </button>
     {% endif %}
 </div>
@@ -27,9 +28,9 @@
 
 {% macro render_sticker(msg) %}
     {% if msg.is_video %}
-    <video class="message-sticker" width="240" controls playsinline muted loop preload="none" aria-label="{{ msg.sticker_emoji or 'Animated sticker' }}" src="/media/stream/{{ chat_id }}/{{ msg.id }}"></video>
+    <video class="message-sticker" width="240" controls playsinline muted loop preload="none" aria-label="{{ msg.sticker_emoji or 'Animated sticker' }}" src="{{ media_root }}/stream/{{ chat_id }}/{{ msg.id }}"></video>
     {% else %}
-    <img class="message-sticker" src="/media/{{ chat_id }}/{{ msg.id }}" loading="lazy" alt="{{ msg.sticker_emoji or 'Sticker' }}">
+    <img class="message-sticker" src="{{ media_root }}/{{ chat_id }}/{{ msg.id }}" loading="lazy" alt="{{ msg.sticker_emoji or 'Sticker' }}">
     {% endif %}
 {% endmacro %}
 
@@ -44,7 +45,7 @@
     {% if not msg.is_outgoing %}
     <div class="message-avatar">
         {% if msg.avatar_url %}
-        <img src="{{ msg.avatar_url }}" alt="" loading="lazy">
+        <img src="{{ account_path_prefix | default('') }}{{ msg.avatar_url }}" alt="" loading="lazy">
         {% else %}
         <div class="avatar-placeholder" style="background-color: {{ msg.sender_color or 'var(--surface-border)' }}">{{ msg.sender_initials or '?' }}</div>
         {% endif %}
@@ -74,10 +75,10 @@
                 <div class="audio-player">
                     <div class="attachment-title">{{ '🎤 Voice message' if part.is_voice else (part.audio_title or 'Audio') }}</div>
                     {% if part.audio_performer %}<div class="attachment-detail">{{ part.audio_performer }}</div>{% endif %}
-                    <audio controls preload="none" src="/media/{{ chat_id }}/{{ part.id }}"></audio>
+                    <audio controls preload="none" src="{{ media_root }}/{{ chat_id }}/{{ part.id }}"></audio>
                 </div>
                 {% else %}
-                <a class="file-attachment" href="/media/{{ chat_id }}/{{ part.id }}/full">{{ part.file_name or 'Open attachment' }}</a>
+                <a class="file-attachment" href="{{ media_root }}/{{ chat_id }}/{{ part.id }}/full">{{ part.file_name or 'Open attachment' }}</a>
                 {% endif %}
                 {{ render_reactions(part, loop.index) }}
             </div>
@@ -91,7 +92,7 @@
         <div class="audio-player">
             <div class="attachment-title">{{ '🎤 Voice message' if msg.is_voice else (msg.audio_title or 'Audio') }}</div>
             {% if msg.audio_performer %}<div class="attachment-detail">{{ msg.audio_performer }}</div>{% endif %}
-            <audio controls preload="none" src="/media/{{ chat_id }}/{{ msg.id }}"></audio>
+            <audio controls preload="none" src="{{ media_root }}/{{ chat_id }}/{{ msg.id }}"></audio>
         </div>
         {% elif msg.is_poll %}
         <div class="poll-content">
@@ -100,7 +101,7 @@
             {% for option in msg.poll_options %}<div class="poll-option">{{ option }}</div>{% endfor %}
         </div>
         {% elif msg.is_document %}
-        <a class="file-attachment" href="/media/{{ chat_id }}/{{ msg.id }}/full">
+        <a class="file-attachment" href="{{ media_root }}/{{ chat_id }}/{{ msg.id }}/full">
             <span aria-hidden="true">📄</span><span><strong>{{ msg.file_name or 'File' }}</strong>{% if msg.file_size is not none %}<small>{{ msg.file_size | filesizeformat }}</small>{% endif %}</span>
         </a>
         {% elif msg.has_media and not msg.webpage_url %}

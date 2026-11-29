@@ -76,6 +76,18 @@ class SqliteUserRepository(BaseSqliteRepository, UserRepository):
 
         return await self._execute(_fetch)
 
+    async def list_accounts(self) -> list[tuple[int, str | None]]:
+        def fetch():
+            with self._connect() as conn:
+                return [
+                    (row["id"], row["username"])
+                    for row in conn.execute(
+                        "SELECT id, username FROM users WHERE session_string IS NOT NULL ORDER BY id"
+                    )
+                ]
+
+        return await self._execute(fetch)
+
     async def create_user(self, user: User) -> None:
         enc_session = self.crypto.encrypt(user.session_string)
         enc_ai_key = self.crypto.encrypt(user.ai_api_key)

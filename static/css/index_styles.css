@@ -53,3 +53,19 @@
   margin: 0.35rem 0 0;
   font-size: 0.9rem;
 }
+.chat-account {
+  color: var(--text-accent);
+  font-size: 0.78rem;
+  overflow-wrap: anywhere;
+}
+
+.combined-pages {
+  display: flex;
+  gap: 16px;
+  margin-block: 16px;
+}
+
+.combined-pages a,
+.chat-list-status a {
+  color: var(--text-accent);
+}
