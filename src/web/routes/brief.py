@@ -182,14 +182,14 @@ async def brief_gemini(app, account_id, check):
         check()
         if not user or user.telegram_id != account_id:
             raise AccountChanged()
-        api_key = get_settings().GEMINI_API_KEY
-        if not api_key or not user.ai_model:
-            raise BriefUnavailable(
-                "Configure the deployment Gemini API key and an account model."
-            )
+        settings = get_settings()
+        api_key = settings.GEMINI_API_KEY
+        model = settings.GEMINI_MODEL
+        if not api_key or not model:
+            raise BriefUnavailable("Configure the deployment Gemini API key and model.")
         client = None
         try:
-            client = GeminiJSON(api_key, user.ai_model, timeout_ms=25_000)
+            client = GeminiJSON(api_key, model, timeout_ms=25_000)
             yield client
         except AccountChanged:
             raise

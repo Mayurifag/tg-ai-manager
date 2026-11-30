@@ -94,11 +94,16 @@ class PrivateBrief(unittest.IsolatedAsyncioTestCase):
         app.rule_service = SimpleNamespace(get_effective_rules=self.empty_rules)
         app.user_repo = SimpleNamespace(get_user=self.get_user)
         self.client = app.test_client()
-        self.enterContext(patch("src.web.routes.brief.GeminiJSON", return_value=self))
+        self.gemini_factory = self.enterContext(
+            patch("src.web.routes.brief.GeminiJSON", return_value=self)
+        )
         self.enterContext(
             patch(
                 "src.web.routes.brief.get_settings",
-                return_value=SimpleNamespace(GEMINI_API_KEY="test-key"),
+                return_value=SimpleNamespace(
+                    GEMINI_API_KEY="test-key",
+                    GEMINI_MODEL="global-model",
+                ),
             )
         )
         self.enterContext(
@@ -145,7 +150,18 @@ class PrivateBrief(unittest.IsolatedAsyncioTestCase):
     async def get_user(self, _):
         return SimpleNamespace(
             telegram_id=self.app.tg_adapter.verified_account_id,
-            ai_model="test-model",
+        )
+
+    async def test_scan_uses_the_global_gemini_configuration(self):
+        self.telegram.messages[10] = telegram_message(10, "No durable fact")
+
+        async def respond(_):
+            return []
+
+        self.respond = respond
+        await self.scan()
+        self.gemini_factory.assert_called_with(
+            "test-key", "global-model", timeout_ms=25_000
         )
 
     async def generate_json(

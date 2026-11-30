@@ -86,19 +86,18 @@
 
     <div class="section-card">
         <div style="font-size:1rem;font-weight:600;color:#ccc;margin-bottom:12px;">🤖 AI Configuration</div>
-        <p>Enabling AI Read for a chat or topic sends eligible message text to Google's Gemini API. The deployment shares one API key across accounts; configure a model for this account first. Requests may incur charges; long messages, timeouts, and invalid responses are skipped. A positive result still requires the selective unread safety check.</p>
+        <p>Enabling AI Read for a chat or topic sends eligible message text to Google's Gemini API. The deployment shares one API key and model across all accounts. Requests may incur charges; long messages, timeouts, and invalid responses are skipped. A positive result still requires the selective unread safety check.</p>
         <p>The app requests <code>store=false</code> for optional API logs, but this does not prevent Google's abuse-monitoring retention or other processing. Google may use unpaid-tier content to improve its products. See <a href="https://ai.google.dev/gemini-api/terms" target="_blank" rel="noopener noreferrer">Gemini API terms</a>.</p>
         <div class="gs-expanded-row">
-            <div class="gs-display-card {{ 'has-content' if settings.ai_model else '' }}" id="card-ai-model">
+            <div class="gs-display-card {{ 'has-content' if gemini_model else '' }}" id="card-ai-model">
                 <div class="gs-display-header">
-                    <span>AI Model</span>
-                    <button class="edit-icon-btn" onclick="openModal('modal-ai-model')" aria-label="Edit AI Model" aria-haspopup="dialog" aria-controls="modal-ai-model">✏️ Edit</button>
+                    <span>Gemini Model (all accounts)</span>
                 </div>
                 <div class="gs-display-content">
-                    {% if settings.ai_model %}
-                    <code class="regex-block">{{ settings.ai_model }}</code>
+                    {% if gemini_model %}
+                    <code class="regex-block">{{ gemini_model }}</code>
                     {% else %}
-                    <span class="gs-none">Not configured</span>
+                    <span class="gs-none">Not configured for this deployment</span>
                     {% endif %}
                 </div>
             </div>
@@ -184,26 +183,6 @@
         <div class="modal-footer">
             <button class="btn-cancel" onclick="closeModal('modal-regex')">Cancel</button>
             <button class="btn-save" onclick="saveField('autoread_regex', 'input-regex')">Save</button>
-        </div>
-    </div>
-</dialog>
-
-<dialog id="modal-ai-model" class="modal-overlay" aria-labelledby="modal-ai-model-title">
-    <div class="modal-content">
-        <div class="modal-header">
-            <h3 id="modal-ai-model-title">Edit AI Model</h3>
-            <button type="button" class="modal-close" onclick="closeModal('modal-ai-model')" aria-label="Close">&times;</button>
-        </div>
-        <div class="modal-body">
-            <input type="text" id="input-ai-model" aria-label="AI model" aria-describedby="help-ai-model"
-                style="width:100%; background:#2a2a2c; border:1px solid #444; color:#fff; border-radius:4px; padding:10px; font-family:monospace;"
-                value="{{ settings.ai_model }}" placeholder="gemini-2.0-flash-lite-preview">
-            <div class="help-text" id="help-ai-model">The model identifier for the selected AI provider.</div>
-            <p class="modal-status" role="status" aria-live="polite"></p>
-        </div>
-        <div class="modal-footer">
-            <button class="btn-cancel" onclick="closeModal('modal-ai-model')">Cancel</button>
-            <button class="btn-save" onclick="saveAiModel()">Save</button>
         </div>
     </div>
 </dialog>

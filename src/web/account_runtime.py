@@ -62,6 +62,7 @@ def configure_account(app, account, adapter):
         adapter,
         app.user_repo,
         gemini_api_key=settings.GEMINI_API_KEY,
+        gemini_model=settings.GEMINI_MODEL,
         user_id=user_id,
     )
     account.chat_interactor = ChatInteractor(

@@ -176,16 +176,6 @@ function renderRegexDisplay(regex) {
   display.closest(".gs-display-card").classList.add("has-content");
 }
 
-window.saveAiModel = async function () {
-  const input = document.getElementById("input-ai-model");
-  const val = input.value;
-  const dialog = document.getElementById("modal-ai-model");
-  const session = dialogSessions.get(dialog);
-  if (!(await patchSetting({ ai_model: val }))) return;
-  renderAiModelDisplay(val);
-  finishDialogSave(dialog, session, input, val);
-};
-
 window.saveAiPrompt = async function () {
   const input = document.getElementById("input-ai-prompt");
   const val = input.value;
@@ -195,19 +185,6 @@ window.saveAiPrompt = async function () {
   renderAiPromptDisplay(val);
   finishDialogSave(dialog, session, input, val);
 };
-
-function renderAiModelDisplay(val) {
-  const card = document.getElementById("card-ai-model");
-  if (!card) return;
-  const display = card.querySelector(".gs-display-content");
-  if (!val || !val.trim()) {
-    display.innerHTML = '<span class="gs-none">Not configured</span>';
-    card.classList.remove("has-content");
-  } else {
-    display.innerHTML = `<code class="regex-block">${window.TG.escapeHtml(val)}</code>`;
-    card.classList.add("has-content");
-  }
-}
 
 function renderAiPromptDisplay(val) {
   const card = document.getElementById("card-ai-prompt");

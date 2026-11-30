@@ -68,7 +68,6 @@ class SettingsPatch:
             "autoread_bots": 4096,
             "autoread_regex": 1024,
             "ai_provider": 32,
-            "ai_model": 256,
             "ai_prompt": 16384,
         }
         if not values or not values.keys() <= bool_fields | text_limits.keys():

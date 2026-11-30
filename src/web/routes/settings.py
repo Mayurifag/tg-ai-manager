@@ -88,6 +88,7 @@ async def settings_view():
             settings=user,
             rules_import_configured=bool(config.RULES_SYNC_URL),
             gemini_api_key_configured=bool(config.GEMINI_API_KEY),
+            gemini_model=config.GEMINI_MODEL,
         )
 
     return await _account_bound_read(render_page)
@@ -105,7 +106,7 @@ async def save_settings():
     if not current_user:
         return jsonify({"error": "User not found"}), 404
 
-    ai_changed = bool(patch.values.keys() & {"ai_provider", "ai_model", "ai_prompt"})
+    ai_changed = bool(patch.values.keys() & {"ai_provider", "ai_prompt"})
     rule_service = get_rule_service() if ai_changed else None
     with rule_service.ai_policy_change() if rule_service else nullcontext():
         updated = await repo.update_fields(
@@ -363,7 +364,6 @@ async def api_export_rules():
         "autoread_regex": user.autoread_regex,
         "debug_mode": user.debug_mode,
         "ai_provider": user.ai_provider,
-        "ai_model": user.ai_model,
         "ai_prompt": user.ai_prompt,
     }
 

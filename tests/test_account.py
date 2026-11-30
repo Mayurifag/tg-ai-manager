@@ -215,26 +215,35 @@ class AccountScope(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(image.status_code, 200)
         self.assertEqual(await image.get_data(), b"avatar")
 
-    async def test_settings_uses_the_global_gemini_api_key(self):
+    async def test_settings_uses_the_global_gemini_configuration(self):
         config = SimpleNamespace(
             RULES_SYNC_URL=None,
             GEMINI_API_KEY="test-key",
+            GEMINI_MODEL="global-model",
         )
         with patch("src.web.routes.settings.get_settings", return_value=config):
             page = await self.client.get("/settings")
-            rejected = await self.client.patch(
+            rejected_key = await self.client.patch(
                 "/api/settings",
                 headers=self.headers("current"),
                 json={"ai_api_key": "per-account-key"},
+            )
+            rejected_model = await self.client.patch(
+                "/api/settings",
+                headers=self.headers("current"),
+                json={"ai_model": "per-account-model"},
             )
 
         html = await page.get_data(as_text=True)
         self.assertEqual(page.status_code, 200)
         self.assertIn("Configured for all accounts", html)
+        self.assertIn("global-model", html)
         self.assertNotIn("Edit AI API Key", html)
-        self.assertEqual(rejected.status_code, 400)
+        self.assertNotIn("Edit AI Model", html)
+        self.assertEqual(rejected_key.status_code, 400)
+        self.assertEqual(rejected_model.status_code, 400)
 
-    async def test_rule_service_uses_the_global_gemini_api_key(self):
+    async def test_rule_service_uses_the_global_gemini_configuration(self):
         classifier = object()
         user = User(
             ai_api_key="legacy-key",
@@ -250,13 +259,14 @@ class AccountScope(unittest.IsolatedAsyncioTestCase):
                 self.adapter,
                 self.app.user_repo,
                 gemini_api_key="global-key",
+                gemini_model="global-model",
             )
             result = service._create_ai_classifier(user)
 
         self.assertIs(result, classifier)
         factory.assert_called_once_with(
             api_key="global-key",
-            model="test-model",
+            model="global-model",
             prompt="test-prompt",
         )
 
