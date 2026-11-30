@@ -1,4 +1,4 @@
-{% macro render_chat_card(chat, parent_id=none, prefix='', account_label=none) %}
+{% macro render_chat_card(chat, parent_id=none, prefix='', account_name=none, account_avatar_id=none) %}
 {# Determine the correct link for the chat or topic #}
 {% set link = "/chat/" ~ chat.id %}
 {% if chat.type.value == 'forum' %}
@@ -11,7 +11,7 @@
     %}data-is-pinned="true" {% endif %}>
     <a href="{{ prefix }}{{ link }}" class="chat-card-link">
     <div class="chat-content">
-        {# --- Avatar/Icon --- #}
+        {% if account_name %}<div class="chat-avatar-wrap">{% endif %}
         {% if chat.type.value == 'topic' %}
         <div class="avatar" style="background-color: #e0f7fa;">
             {% if chat.icon_emoji %}
@@ -25,8 +25,14 @@
         {% else %}
         <div class="avatar">{{ chat.name[0] | upper }}</div>
         {% endif %}
+        {% if account_name %}
+        <span class="chat-account-avatar" role="img" aria-label="Account: {{ account_name }}" title="{{ account_name }}">
+            <span aria-hidden="true">{{ account_name.lstrip('@')[:1] | upper }}</span>
+            {% if account_avatar_id %}<img src="{{ prefix }}{{ url_for('media.get_avatar', chat_id=account_avatar_id) }}" alt="" loading="lazy">{% endif %}
+        </span>
+        </div>
+        {% endif %}
 
-        {# --- Chat Info --- #}
         <div class="chat-info">
             <div class="chat-header">
                 <span class="chat-name" title="{{ chat.name }}">{{ chat.name }}</span>
@@ -38,14 +44,12 @@
                 {% endif %}
             </div>
 
-            {% if account_label %}<div class="chat-account">{{ account_label }}</div>{% endif %}
             <div class="preview">
                 {{ chat.last_message_preview or 'No messages' }}
             </div>
         </div>
     </div>
 
-    {# --- Meta/Unread Count --- #}
     {% if chat.unread_count > 0 %}
     <div class="meta">
         <div class="unread">
@@ -54,7 +58,7 @@
     </div>
     {% endif %}
     </a>
-    {% if chat.unread_count > 0 and account_label is none %}
+    {% if chat.unread_count > 0 and account_name is none %}
     <button type="button" class="mark-read-btn" data-chat-id="{{ parent_id if chat.type.value == 'topic' else chat.id }}"
         data-topic-id="{{ chat.id if chat.type.value == 'topic' else '' }}" title="Mark as Read">
         mark read

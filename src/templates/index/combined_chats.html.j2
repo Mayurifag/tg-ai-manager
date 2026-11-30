@@ -5,8 +5,8 @@
 </p>
 {% endif %}
 <div class="chat-list">
-    {% for chat, id, label, prefix in rows %}
-    <div class="chat-card-wrapper" data-account-id="{{ id }}" data-chat-id="{{ chat.id }}">{{ cards.render_chat_card(chat, prefix=prefix, account_label=label) }}</div>
+    {% for chat, id, name, prefix, avatar_id in rows %}
+    <div class="chat-card-wrapper" data-account-id="{{ id }}" data-chat-id="{{ chat.id }}">{{ cards.render_chat_card(chat, prefix=prefix, account_name=name, account_avatar_id=avatar_id) }}</div>
     {% endfor %}
 </div>
 {% if not rows %}

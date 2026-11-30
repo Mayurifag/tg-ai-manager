@@ -15,6 +15,11 @@ if (combinedFeed) {
         redirect: "error",
         signal: AbortSignal.timeout(12_000),
       });
+      if (response.status === 204) {
+        const destination = response.headers.get("X-Account-Redirect");
+        if (destination) location.replace(destination);
+        return;
+      }
       if (!response.ok) return;
       const html = await response.text();
       if (

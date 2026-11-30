@@ -1,11 +1,18 @@
 {% if account_options %}
 <nav class="account-nav" aria-label="Telegram accounts">
+    {% if account_options | length > 1 %}
     <a href="/accounts/all" class="setting-option sidebar-link" aria-label="All accounts" title="All accounts"{% if current_account_id is none %} aria-current="page"{% endif %}>
         <span aria-hidden="true">≡</span><span class="sidebar-label">All accounts</span>
     </a>
+    {% endif %}
     {% for id, name, prefix, account in account_options %}
-    <a href="{{ prefix }}/" class="setting-option sidebar-link" aria-label="{{ name }}" title="{{ name }}"{% if current_account_id == id %} aria-current="true"{% endif %}>
-        <span class="account-initial" aria-hidden="true">{{ name.lstrip('@')[:1] | upper }}</span><span class="sidebar-label">{{ name }}</span>
+    {% set avatar_id = account.tg_adapter.profile_avatar_id %}
+    <a href="{{ prefix }}/" class="setting-option sidebar-link" aria-label="{{ name }}" title="{{ name }}"{% if current_account_id == id %} aria-current="page"{% endif %}>
+        <span class="account-nav-avatar" aria-hidden="true">
+            <span>{{ name.lstrip('@')[:1] | upper }}</span>
+            {% if avatar_id %}<img src="{{ prefix }}{{ url_for('media.get_avatar', chat_id=avatar_id) }}" alt="" loading="lazy">{% endif %}
+        </span>
+        <span class="sidebar-label">{{ name }}</span>
     </a>
     {% endfor %}
     <a href="/accounts/add" class="setting-option sidebar-link" aria-label="Add account" title="Add account">

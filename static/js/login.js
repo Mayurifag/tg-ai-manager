@@ -107,6 +107,7 @@ async function goToPasswordStep() {
     .querySelectorAll(".step")
     .forEach((s) => s.classList.remove("active"));
   document.getElementById("password-step").classList.add("active");
+  document.getElementById("password").focus();
 
   try {
     const res = await fetch(
@@ -143,12 +144,12 @@ window.verifyPassword = async function () {
     } else {
       showError(data.error || "Invalid Password");
       btn.disabled = false;
-      btn.innerText = "Verify Password";
+      btn.innerText = "Continue";
     }
   } catch (e) {
     showError("Network Error");
     btn.disabled = false;
-    btn.innerText = "Verify Password";
+    btn.innerText = "Continue";
   }
 };
 

@@ -87,9 +87,9 @@ class AccountScope(unittest.IsolatedAsyncioTestCase):
             app.saved_account_labels[1] = self.user.username
             original = app.tg_adapter.account_token
             page = await client.get("/login")
-            self.assertIn(
-                f'data-account="{original}"', await page.get_data(as_text=True)
-            )
+            login_html = await page.get_data(as_text=True)
+            self.assertIn(f'data-account="{original}"', login_html)
+            self.assertNotIn("Back to all accounts", login_html)
             with patch.object(
                 TelethonAdapter,
                 "start_qr_login",
@@ -200,6 +200,7 @@ class AccountScope(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await result.get_json())["account_token"], "new-attempt")
 
     async def test_sidebar_profile(self):
+        self.app.saved_account_labels = {1: self.user.username}
         self.adapter.stickers = SimpleNamespace(
             check=lambda: None, prefetch=lambda: None
         )
@@ -208,6 +209,8 @@ class AccountScope(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(page.status_code, 200)
         for content in ("Example Person", "@example", "/media/avatar/42"):
             self.assertIn(content, html)
+        self.assertIn('class="account-nav-avatar"', html)
+        self.assertNotIn('aria-label="All accounts"', html)
         image = await self.client.get("/media/avatar/42")
         self.assertEqual(image.status_code, 200)
         self.assertEqual(await image.get_data(), b"avatar")
@@ -348,7 +351,7 @@ class AccountScope(unittest.IsolatedAsyncioTestCase):
             is_connected=lambda: True,
             mark_as_read=AsyncMock(),
             display_name="Second Account",
-            profile_avatar_id=None,
+            profile_avatar_id=84,
             get_chats=AsyncMock(return_value=[chat("Older unread", 3, 27)]),
             get_chat_avatar=AsyncMock(return_value=b"second-avatar"),
         )
@@ -371,10 +374,16 @@ class AccountScope(unittest.IsolatedAsyncioTestCase):
         html = await page.get_data(as_text=True)
         self.assertEqual(page.status_code, 200)
         self.assertLess(html.index("Older unread"), html.index("Newer read"))
-        for prefix, label in (("", "@example"), ("/accounts/2", "@secondary")):
-            self.assertIn(f'class="chat-account">{label}', html)
+        for prefix, name, avatar_id in (
+            ("", "Example Person", 42),
+            ("/accounts/2", "Second Account", 84),
+        ):
+            self.assertIn(f'aria-label="Account: {name}"', html)
             self.assertIn(f'href="{prefix}/chat/42"', html)
             self.assertIn(f'src="{prefix}/media/avatar/42"', html)
+            self.assertIn(f'src="{prefix}/media/avatar/{avatar_id}"', html)
+            self.assertIn(f'aria-label="{name}"', html)
+        self.assertNotIn('class="chat-account"', html)
 
         page = await self.client.get("/accounts/2/")
         html = await page.get_data(as_text=True)
@@ -395,6 +404,25 @@ class AccountScope(unittest.IsolatedAsyncioTestCase):
         del self.app.saved_account_labels[1]
         page = await self.client.get("/")
         self.assertEqual(page.location, "/accounts/all")
+
+    async def test_all_accounts_redirects_when_only_one_account_is_saved(self):
+        self.app.saved_account_labels = {1: "@example"}
+
+        page = await self.client.get("/accounts/all")
+        self.assertEqual(page.status_code, 302)
+        self.assertEqual(page.location, "/")
+
+        fragment = await self.client.get("/accounts/all?fragment=1")
+        self.assertEqual(fragment.status_code, 204)
+        self.assertEqual(fragment.headers["X-Account-Redirect"], "/")
+
+        self.add_second_account()
+        self.app.saved_account_labels = {2: "@secondary"}
+        page = await self.client.get("/accounts/all")
+        self.assertEqual(page.location, "/accounts/2/")
+        fragment = await self.client.get("/accounts/all?fragment=1")
+        self.assertEqual(fragment.status_code, 204)
+        self.assertEqual(fragment.headers["X-Account-Redirect"], "/accounts/2/")
 
     async def test_combined_feed_discards_a_retired_account_response(self):
         other = self.add_second_account()

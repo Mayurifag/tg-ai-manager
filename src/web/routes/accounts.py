@@ -21,7 +21,7 @@ def account_options(app):
             options.append(
                 (
                     account_id,
-                    username or adapter.display_name or "Telegram account",
+                    adapter.display_name or username or "Telegram account",
                     account_prefix(account_id),
                     account,
                 )
@@ -67,6 +67,11 @@ async def feed():
     options = account_options(app)
     if not options and fragment == "0":
         return redirect("/login")
+    if len(options) == 1:
+        destination = f"{options[0][2]}/"
+        if fragment == "1":
+            return "", 204, {"X-Account-Redirect": destination}
+        return redirect(destination)
     request._combined_account_snapshot = (
         app.saved_account_labels.copy(),
         tuple(
@@ -111,7 +116,8 @@ async def feed():
         ):
             unavailable.append((prefix, label))
             continue
-        items.extend((chat, account_id, label, prefix) for chat in chats)
+        avatar_id = adapter.profile_avatar_id
+        items.extend((chat, account_id, label, prefix, avatar_id) for chat in chats)
 
     items.sort(
         key=lambda item: (

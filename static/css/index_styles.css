@@ -13,6 +13,44 @@
   color: #aaa;
 }
 
+.chat-avatar-wrap {
+  position: relative;
+  flex: none;
+  width: 48px;
+  height: 48px;
+  margin-right: 1rem;
+}
+
+.chat-avatar-wrap > .avatar {
+  margin-right: 0;
+}
+
+.chat-account-avatar {
+  position: absolute;
+  right: -4px;
+  bottom: -4px;
+  display: grid;
+  width: 20px;
+  height: 20px;
+  place-items: center;
+  overflow: hidden;
+  border: 2px solid var(--surface-bg);
+  border-radius: 50%;
+  background: #087eb7;
+  color: #fff;
+  font-size: 0.65rem;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.chat-account-avatar img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
 .meta {
   text-align: right;
   /* Removed min-width to allow the mark-read button to sit closer to the badge */
@@ -53,12 +91,6 @@
   margin: 0.35rem 0 0;
   font-size: 0.9rem;
 }
-.chat-account {
-  color: var(--text-accent);
-  font-size: 0.78rem;
-  overflow-wrap: anywhere;
-}
-
 .combined-pages {
   display: flex;
   gap: 16px;

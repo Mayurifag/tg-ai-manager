@@ -5,133 +5,55 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="color-scheme" content="dark">
-    <title>Login - Telegram Manager</title>
-    <link rel="stylesheet" href="/static/css/base.css">
+    <title>{{ 'Reconnect account' if current_user and current_user.session_string else 'Connect account' }} - Telegram Manager</title>
+    <link rel="stylesheet" href="/static/css/base.css?t={{ 'static/css/base.css' | file_mtime }}">
+    <link rel="stylesheet" href="/static/css/login.css?t={{ 'static/css/login.css' | file_mtime }}">
     <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js" integrity="sha512-CNgIRecGo7nphbeZ04Sc13ka07paqdeTu0WR1IM4kNcpmBAUSHSQX0FslNhTDadL4O5SAGapGt4FodqL8My0mA==" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
-    <style>
-        body {
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            box-sizing: border-box;
-            min-height: 100dvh;
-            padding: 16px;
-            background: #0e0e10;
-        }
-
-        .login-card {
-            box-sizing: border-box;
-            background: #1a1a1c;
-            padding: 40px;
-            border-radius: 8px;
-            border: 1px solid #333;
-            width: min(380px, 100%);
-            box-shadow: 0 4px 20px rgba(0, 0, 0, 0.5);
-            text-align: center;
-        }
-
-        h2 {
-            margin-top: 0;
-            color: #fff;
-            margin-bottom: 20px;
-        }
-
-        input {
-            width: 100%;
-            padding: 12px;
-            margin-bottom: 15px;
-            background: #2a2a2c;
-            border: 1px solid #444;
-            color: #fff;
-            border-radius: 4px;
-            box-sizing: border-box;
-        }
-
-        button {
-            width: 100%;
-            padding: 12px;
-            background: #2196f3;
-            color: white;
-            border: none;
-            border-radius: 4px;
-            font-size: 1rem;
-            cursor: pointer;
-            font-weight: bold;
-            margin-top: 10px;
-        }
-
-        button:hover {
-            background: #1976d2;
-        }
-
-        .error {
-            color: #f44336;
-            margin-bottom: 15px;
-            font-size: 0.9rem;
-            display: none;
-            background: rgba(244, 67, 54, 0.1);
-            padding: 8px;
-            border-radius: 4px;
-        }
-
-        .step {
-            display: none;
-        }
-
-        .step.active {
-            display: block;
-        }
-
-        .hint {
-            font-size: 0.8rem;
-            color: #888;
-            margin-bottom: 10px;
-            display: block;
-        }
-
-        #qrcode {
-            background: white;
-            padding: 15px;
-            border-radius: 8px;
-            width: fit-content;
-            margin: 0 auto 20px auto;
-        }
-
-        .qr-placeholder {
-            text-align: center;
-            color: #666;
-            margin-bottom: 20px;
-            font-style: italic;
-        }
-    </style>
 </head>
 
-<body data-account="{{ account_token }}" data-prefix="{{ account_path_prefix }}">
-    <div class="login-card">
-        <h2>{{ 'Reconnect Telegram account' if current_user and current_user.session_string else 'Add Telegram account' }}</h2>
-        {% if account_options %}<a href="/accounts/all">Back to all accounts</a>{% endif %}
+<body class="login-page" data-account="{{ account_token }}" data-prefix="{{ account_path_prefix }}">
+    <main class="login-shell">
+    <section class="login-card" aria-labelledby="login-heading">
+        <header class="login-header">
+            <p class="login-product">Telegram Manager</p>
+            <h1 id="login-heading">{{ 'Reconnect your account' if current_user and current_user.session_string else 'Connect a Telegram account' }}</h1>
+            <p>Use Telegram’s device-linking flow. Your password and login code stay between this manager and Telegram.</p>
+            {% if account_options | length > 1 %}<a class="login-back" href="/accounts/all">Back to all accounts</a>{% endif %}
+        </header>
         <div class="error" id="error-msg" role="alert"></div>
 
         <div id="qr-step" class="step active">
-            <p>In Telegram, switch to the account you want to sign in with. Open Settings → Devices → Link Desktop Device.</p>
-            <div class="qr-placeholder" id="qr-status-text">Generating QR...</div>
-            <div id="qrcode"></div>
+            <div class="login-instructions">
+                <h2>Scan from Telegram</h2>
+                <ol>
+                    <li>Switch to the account you want to connect.</li>
+                    <li>Open <strong>Settings → Devices</strong>.</li>
+                    <li>Select <strong>Link Desktop Device</strong> and scan the code.</li>
+                </ol>
+                <p class="login-note">Keep this page open until Telegram confirms the connection.</p>
+            </div>
+            <div class="login-qr-panel">
+                <div class="qr-placeholder" id="qr-status-text" role="status">Generating QR code…</div>
+                <div id="qrcode" role="img" aria-label="Telegram login QR code"></div>
+            </div>
         </div>
 
         <div id="password-step" class="step">
-            <label class="hint" for="password">Two-Step Verification</label>
-            <p id="password-hint-text"
-                style="color: #4caf50; font-size: 0.85rem; margin-top: -5px; margin-bottom: 10px;"></p>
-            <input type="password" id="password" placeholder="Cloud Password" aria-describedby="password-hint-text">
-            <button onclick="verifyPassword()">Verify Password</button>
+            <h2>Enter your Telegram password</h2>
+            <p>Telegram requires two-step verification for this account.</p>
+            <label for="password">Cloud password</label>
+            <p id="password-hint-text"></p>
+            <input type="password" id="password" autocomplete="current-password" aria-describedby="password-hint-text">
+            <button type="button" class="login-primary" onclick="verifyPassword()">Continue</button>
         </div>
         <div class="error" id="forget-account-error" role="alert"></div>
         {% if current_user and current_user.session_string %}
-        <button id="forget-account" type="button">Forget saved account</button>
+        <button id="forget-account" class="login-secondary login-danger" type="button">Forget saved account</button>
         {% elif account_options %}
-        <button id="forget-account" type="button" data-cancel>Cancel sign-in</button>
+        <button id="forget-account" class="login-secondary" type="button" data-cancel>Cancel sign-in</button>
         {% endif %}
-    </div>
+    </section>
+    </main>
 
     <script src="/static/js/login.js?t={{ 'static/js/login.js' | file_mtime }}"></script>
 </body>
