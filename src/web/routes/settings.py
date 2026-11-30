@@ -82,10 +82,12 @@ async def settings_view():
         check()
         if not user:
             user = User()
+        config = get_settings()
         return await render_template(
             "settings/settings.html.j2",
             settings=user,
-            rules_import_configured=bool(get_settings().RULES_SYNC_URL),
+            rules_import_configured=bool(config.RULES_SYNC_URL),
+            gemini_api_key_configured=bool(config.GEMINI_API_KEY),
         )
 
     return await _account_bound_read(render_page)
@@ -103,9 +105,7 @@ async def save_settings():
     if not current_user:
         return jsonify({"error": "User not found"}), 404
 
-    ai_changed = bool(
-        patch.values.keys() & {"ai_provider", "ai_model", "ai_api_key", "ai_prompt"}
-    )
+    ai_changed = bool(patch.values.keys() & {"ai_provider", "ai_model", "ai_prompt"})
     rule_service = get_rule_service() if ai_changed else None
     with rule_service.ai_policy_change() if rule_service else nullcontext():
         updated = await repo.update_fields(

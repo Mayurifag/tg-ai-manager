@@ -186,23 +186,6 @@ window.saveAiModel = async function () {
   finishDialogSave(dialog, session, input, val);
 };
 
-window.saveAiKey = async function () {
-  const input = document.getElementById("input-ai-key");
-  const val = input.value;
-  const dialog = document.getElementById("modal-ai-key");
-  const session = dialogSessions.get(dialog);
-  if (!val) {
-    closeModal("modal-ai-key");
-    return;
-  }
-  if (!(await patchSetting({ ai_api_key: val }))) return;
-  const card = document.getElementById("card-ai-key");
-  const display = card.querySelector(".gs-display-content");
-  display.innerHTML = "<span>••••••••</span>";
-  card.classList.add("has-content");
-  finishDialogSave(dialog, session, input, val, true);
-};
-
 window.saveAiPrompt = async function () {
   const input = document.getElementById("input-ai-prompt");
   const val = input.value;

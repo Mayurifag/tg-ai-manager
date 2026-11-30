@@ -53,6 +53,7 @@ class RuleService:
         user_repo: UserRepository,
         ai_classifier_factory: Optional[AIClassifierFactory] = None,
         *,
+        gemini_api_key: Optional[str] = None,
         user_id: int = 1,
     ):
         self.rule_repo = rule_repo
@@ -60,6 +61,7 @@ class RuleService:
         self.chat_repo = chat_repo
         self.user_repo = user_repo
         self.user_id = user_id
+        self.gemini_api_key = gemini_api_key
         self._ai_classifier_factory = (
             ai_classifier_factory or self._create_ai_classifier
         )
@@ -178,7 +180,7 @@ class RuleService:
             )
 
     def _create_ai_classifier(self, user: User) -> AIClassifier:
-        key = (user.ai_api_key or "", user.ai_model or "", user.ai_prompt)
+        key = (self.gemini_api_key or "", user.ai_model or "", user.ai_prompt)
         if self._ai_classifier_key != key or self._ai_classifier is None:
             classifier = GeminiClassifier(
                 api_key=key[0],
@@ -514,7 +516,7 @@ class RuleService:
         if (
             not event.chat_id
             or not user
-            or not user.ai_api_key
+            or not self.gemini_api_key
             or not user.ai_model
             or not raw_text
         ):

@@ -215,6 +215,51 @@ class AccountScope(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(image.status_code, 200)
         self.assertEqual(await image.get_data(), b"avatar")
 
+    async def test_settings_uses_the_global_gemini_api_key(self):
+        config = SimpleNamespace(
+            RULES_SYNC_URL=None,
+            GEMINI_API_KEY="test-key",
+        )
+        with patch("src.web.routes.settings.get_settings", return_value=config):
+            page = await self.client.get("/settings")
+            rejected = await self.client.patch(
+                "/api/settings",
+                headers=self.headers("current"),
+                json={"ai_api_key": "per-account-key"},
+            )
+
+        html = await page.get_data(as_text=True)
+        self.assertEqual(page.status_code, 200)
+        self.assertIn("Configured for all accounts", html)
+        self.assertNotIn("Edit AI API Key", html)
+        self.assertEqual(rejected.status_code, 400)
+
+    async def test_rule_service_uses_the_global_gemini_api_key(self):
+        classifier = object()
+        user = User(
+            ai_api_key="legacy-key",
+            ai_model="test-model",
+            ai_prompt="test-prompt",
+        )
+        with patch(
+            "src.rules.service.GeminiClassifier", return_value=classifier
+        ) as factory:
+            service = RuleService(
+                None,
+                None,
+                self.adapter,
+                self.app.user_repo,
+                gemini_api_key="global-key",
+            )
+            result = service._create_ai_classifier(user)
+
+        self.assertIs(result, classifier)
+        factory.assert_called_once_with(
+            api_key="global-key",
+            model="test-model",
+            prompt="test-prompt",
+        )
+
     async def test_asset_version_updates_without_recompiling_template(self):
         with patch("src.jinja_filters.os.path.getmtime", return_value=100) as mtime:
             template = self.app.jinja_env.from_string(

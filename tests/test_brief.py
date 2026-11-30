@@ -96,6 +96,12 @@ class PrivateBrief(unittest.IsolatedAsyncioTestCase):
         self.client = app.test_client()
         self.enterContext(patch("src.web.routes.brief.GeminiJSON", return_value=self))
         self.enterContext(
+            patch(
+                "src.web.routes.brief.get_settings",
+                return_value=SimpleNamespace(GEMINI_API_KEY="test-key"),
+            )
+        )
+        self.enterContext(
             patch("src.brief.drafts.prompt", side_effect=lambda name: name)
         )
         self.enterContext(
@@ -139,7 +145,6 @@ class PrivateBrief(unittest.IsolatedAsyncioTestCase):
     async def get_user(self, _):
         return SimpleNamespace(
             telegram_id=self.app.tg_adapter.verified_account_id,
-            ai_api_key="test-key",
             ai_model="test-model",
         )
 

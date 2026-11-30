@@ -11,6 +11,8 @@ class Settings(BaseSettings):
     TG_API_ID: int
     TG_API_HASH: str
 
+    GEMINI_API_KEY: Optional[str] = None
+
     # Configured source for explicit rules imports
     RULES_SYNC_URL: Optional[str] = None
     RULES_SYNC_TOKEN: Optional[str] = None
