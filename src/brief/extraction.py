@@ -25,6 +25,10 @@ MAX_FACTS = 24
 MAX_QUOTE = 180
 
 
+class _SourceQuoteMismatch(ValueError):
+    pass
+
+
 @dataclass(frozen=True)
 class Evidence:
     msg_id: int
@@ -120,13 +124,36 @@ async def extract(
         "prior_facts": prior,
     }
     supplied = {m["id"]: m for m in context} | fresh
-    result = await gemini.generate_json(
-        payload,
-        prompt("extraction"),
-        EXTRACT_SCHEMA,
-        max_tokens=8192,
-        json_schema=True,
-    )
+
+    async def generate(instruction: str):
+        return await gemini.generate_json(
+            payload,
+            instruction,
+            EXTRACT_SCHEMA,
+            max_tokens=8192,
+            json_schema=True,
+        )
+
+    instruction = prompt("extraction")
+    try:
+        return _facts_from_result(
+            await generate(instruction), fresh, prior_by_id, supplied
+        )
+    except _SourceQuoteMismatch:
+        return _facts_from_result(
+            await generate(instruction + prompt("extraction_quote_retry")),
+            fresh,
+            prior_by_id,
+            supplied,
+        )
+
+
+def _facts_from_result(
+    result,
+    fresh: dict[int, dict],
+    prior_by_id: dict[int, dict],
+    supplied: dict[int, dict],
+) -> list[Fact]:
     if not isinstance(result, list) or len(result) > MAX_FACTS:
         raise ValueError("Invalid fact list")
     facts = []
@@ -173,7 +200,7 @@ async def extract(
                 raise ValueError("Unknown or repeated source")
             message = supplied[msg_id]
             if not valid_text(quote, MAX_QUOTE) or quote not in message["text"]:
-                raise ValueError("Source quote does not match")
+                raise _SourceQuoteMismatch("Source quote does not match")
             evidence[msg_id] = Evidence(msg_id, message["date"], quote)
         source_last = max(evidence)
         primary = fresh.get(source_last)

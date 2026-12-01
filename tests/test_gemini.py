@@ -12,6 +12,23 @@ from src.ai.gemini import GeminiClassifier
 from src.brief.extraction import KINDS, OWNERS, SECTIONS, SUBJECTS, extract
 
 
+def extracted_fact(message, quote):
+    return {
+        "section": "person",
+        "subject": "peer",
+        "slot": "city",
+        "value_key": "lyon",
+        "kind": "asserted",
+        "owner": None,
+        "text": "Lives in Lyon",
+        "expires_on": None,
+        "sources": [{"msg_id": message["id"], "quote": quote}],
+        "replaces": [],
+        "replaces_in_chunk": [],
+        "profile_value": None,
+    }
+
+
 class PromptBundle(unittest.TestCase):
     def tearDown(self):
         prompts.load_prompts.cache_clear()
@@ -40,6 +57,64 @@ class GeminiSDKCompatibility(unittest.IsolatedAsyncioTestCase):
         with patch("src.brief.extraction.prompt", return_value="extraction"):
             with self.assertRaisesRegex(ValueError, "Invalid fact list"):
                 await extract(Gemini(), [], [], [])
+
+    async def test_extraction_retries_a_non_verbatim_source_quote(self):
+        message = {
+            "id": 1,
+            "text": "I live in Lyon.",
+            "date": "2026-01-01",
+            "speaker": "peer",
+            "forwarded": False,
+        }
+
+        class Gemini:
+            def __init__(self):
+                self.instructions = []
+
+            async def generate_json(
+                self, text, instruction, schema, *, max_tokens, json_schema
+            ):
+                self.instructions.append(instruction)
+                quote = (
+                    "I reside in Lyon."
+                    if len(self.instructions) == 1
+                    else text["new_messages"][0]["text"]
+                )
+                return [extracted_fact(message, quote)]
+
+        gemini = Gemini()
+        with patch("src.brief.extraction.prompt", side_effect=lambda name: name):
+            facts = await extract(gemini, [message], [], [])
+
+        self.assertEqual(facts[0].sources[0].quote, message["text"])
+        self.assertEqual(
+            gemini.instructions,
+            ["extraction", "extractionextraction_quote_retry"],
+        )
+
+    async def test_extraction_rejects_repeated_non_verbatim_source_quotes(self):
+        message = {
+            "id": 1,
+            "text": "I live in Lyon.",
+            "date": "2026-01-01",
+            "speaker": "peer",
+            "forwarded": False,
+        }
+
+        class Gemini:
+            def __init__(self):
+                self.calls = 0
+
+            async def generate_json(self, *args, **kwargs):
+                self.calls += 1
+                return [extracted_fact(message, "I reside in Lyon.")]
+
+        gemini = Gemini()
+        with patch("src.brief.extraction.prompt", side_effect=lambda name: name):
+            with self.assertRaisesRegex(ValueError, "Source quote does not match"):
+                await extract(gemini, [message], [], [])
+
+        self.assertEqual(gemini.calls, 2)
 
     async def test_beta_model_request_keeps_store_disabled(self):
         self.enterContext(patch("src.ai.gemini.prompt", side_effect=lambda name: name))

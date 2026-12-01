@@ -12,6 +12,7 @@ _PROMPT_NAMES = {
     "classification",
     "classification_additional_prefix",
     "extraction",
+    "extraction_quote_retry",
     "reply",
     "reply_guided",
     "reply_mixed_language",
