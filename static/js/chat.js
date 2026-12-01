@@ -571,7 +571,6 @@ document.getElementById("save-ar-btn").addEventListener("click", async () => {
 });
 
 const container = document.getElementById("messages-container");
-const currentTopicId = topicId;
 let isLoading = false;
 let allLoaded = false;
 let prefetchedHistory = null;
@@ -746,7 +745,7 @@ function showAlbumChanged() {
 
 function historyUrl(offsetId) {
   let url = `/api/chat/${chatId}/history?offset_id=${offsetId}`;
-  if (currentTopicId != null) url += `&topic_id=${currentTopicId}`;
+  if (topicId != null) url += `&topic_id=${topicId}`;
   return url;
 }
 
@@ -1037,7 +1036,7 @@ async function loadOlderMessages() {
 
 const pendingReactions = new Set();
 container.addEventListener("click", async (event) => {
-  const button = event.target.closest(".reaction-pill, .hover-reaction");
+  const button = event.target.closest(".reaction-pill");
   if (!button) return;
   const msgId = Number(button.dataset.msgId);
   const emoji = button.dataset.emoji;
@@ -1160,8 +1159,8 @@ document.addEventListener("tg:event", (e) => {
     return;
   }
   if (
-    currentTopicId &&
-    data.topic_id !== currentTopicId &&
+    topicId &&
+    data.topic_id !== topicId &&
     !(
       data.topic_id == null &&
       [

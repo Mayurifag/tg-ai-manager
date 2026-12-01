@@ -20,7 +20,6 @@ from telethon.errors import (
 )
 
 from src.adapters.telegram.query_errors import unavailable
-from src.config import get_settings
 from src.container import (
     _get_tg_adapter,
     account_path,
@@ -347,7 +346,6 @@ async def _finish_login_locked(adapter) -> None:
 async def _finalize_login_locked(adapter):
     _ensure_login_active(adapter)
     session_string = adapter.get_session_string()
-    settings = get_settings()
 
     me = adapter.self_profile
     if not me or type(getattr(me, "id", None)) is not int or me.id <= 0:
@@ -398,8 +396,6 @@ async def _finalize_login_locked(adapter):
             await repo.create_user(
                 User(
                     id=account.account_id,
-                    api_id=settings.TG_API_ID,
-                    api_hash=settings.TG_API_HASH,
                     username=username,
                     session_string=session_string,
                     telegram_id=me.id,

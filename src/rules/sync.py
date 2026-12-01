@@ -198,10 +198,7 @@ async def _do_sync(
     if len(remote_rules) > _MAX_RULES:
         raise ValueError("Too many rules")
     remote_settings = data.get("user_settings", {})
-    if not isinstance(remote_settings, dict) or remote_settings.keys() & {
-        "ai_api_key",
-        "ai_model",
-    }:
+    if not isinstance(remote_settings, dict):
         raise ValueError("Invalid import settings")
     settings = (
         SettingsPatch.from_json(remote_settings).values if remote_settings else {}

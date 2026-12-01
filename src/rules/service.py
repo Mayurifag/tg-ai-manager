@@ -2,7 +2,6 @@ import asyncio
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
-from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any, Dict, Optional, Tuple
 from weakref import WeakValueDictionary
@@ -391,7 +390,7 @@ class RuleService:
             check()
             rules = await self.rule_repo.get_by_chat_and_topic(chat_id, topic_id)
             check()
-            return deepcopy(user), deepcopy(rules)
+            return user, rules
         finally:
             check()
 

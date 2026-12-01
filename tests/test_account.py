@@ -246,8 +246,6 @@ class AccountScope(unittest.IsolatedAsyncioTestCase):
     async def test_rule_service_uses_the_global_gemini_configuration(self):
         classifier = object()
         user = User(
-            ai_api_key="legacy-key",
-            ai_model="test-model",
             ai_prompt="test-prompt",
         )
         with patch(

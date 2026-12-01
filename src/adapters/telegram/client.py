@@ -35,27 +35,20 @@ class TelethonAdapter(ChatRepository):
     def __init__(
         self,
         session_string: Optional[str],
-        api_id: Optional[int],
-        api_hash: Optional[str],
+        api_id: int,
+        api_hash: str,
         *,
         saved_account_id: int | None = None,
     ):
         self.session = StringSession(session_string or "")
         self._source_session_string = session_string
-        self.api_id = api_id
-        self.api_hash = api_hash
-        self.client: Optional[ITelethonClient] = None
+        self.client: ITelethonClient = RecoveringTelegramClient(
+            self.session, api_id, api_hash, flood_sleep_threshold=0
+        )  # type: ignore
 
         self._self_id: Optional[int] = None
         self._saved_account_id = saved_account_id
         self.self_profile = None
-
-        if self.api_id and self.api_hash:
-            self.client = RecoveringTelegramClient(
-                self.session, self.api_id, self.api_hash, flood_sleep_threshold=0
-            )  # type: ignore
-        else:
-            logger.info("adapter_initialized_no_credentials")
 
         self._event_handler_registered = False
         self._retired = False
@@ -129,7 +122,6 @@ class TelethonAdapter(ChatRepository):
         return (
             not self._retired
             and self._is_connected_flag
-            and self.client is not None
             and self.client.is_connected()
             and self._event_handler_registered
             and self._write_queue.is_running()
@@ -147,7 +139,7 @@ class TelethonAdapter(ChatRepository):
                 await self._disconnect_retired_client()
 
     async def _disconnect_retired_client(self) -> None:
-        if self._retired and self.client and self.client.is_connected():
+        if self._retired and self.client.is_connected():
             await self.client.disconnect()
 
     async def _connect(self, *, is_current: Optional[Callable[[], bool]] = None):
@@ -159,9 +151,6 @@ class TelethonAdapter(ChatRepository):
             return True
 
         if not still_current():
-            return
-        if not self.client:
-            logger.warning("connect_skipped_no_client_initialized")
             return
 
         try:
@@ -196,31 +185,27 @@ class TelethonAdapter(ChatRepository):
             raise_if_task_stopped()
             if is_current is not None:
                 self._ensure_login_current(is_current)
-            if self.client:
-                me = await self.client.get_me()
-                raise_if_task_stopped()
-                if self._retired:
-                    return
-                if is_current is not None:
-                    self._ensure_login_current(is_current)
-                if not me or type(me.id) is not int or me.id <= 0:
-                    raise RuntimeError("Could not identify the Telegram account")
-                if (
-                    self._saved_account_id is not None
-                    and me.id != self._saved_account_id
-                ):
-                    raise AccountChanged()
-                self._self_id = me.id
-                self.self_profile = me
-                self._parser.self_id = me.id
-                logger.info("self_id_cached", user_id=self._self_id)
+            me = await self.client.get_me()
+            raise_if_task_stopped()
+            if self._retired:
+                return
+            if is_current is not None:
+                self._ensure_login_current(is_current)
+            if not me or type(me.id) is not int or me.id <= 0:
+                raise RuntimeError("Could not identify the Telegram account")
+            if self._saved_account_id is not None and me.id != self._saved_account_id:
+                raise AccountChanged()
+            self._self_id = me.id
+            self.self_profile = me
+            self._parser.self_id = me.id
+            logger.info("self_id_cached", user_id=self._self_id)
         except Exception as e:
             raise_if_task_stopped()
             logger.error("fetch_self_id_failed", category=type(e).__name__)
             raise
 
     def _register_handlers(self):
-        if self.client and not self._event_handler_registered:
+        if not self._event_handler_registered:
             self._event_handlers.register_handlers(self.client)
             self._event_handler_registered = True
 
@@ -293,8 +278,6 @@ class TelethonAdapter(ChatRepository):
     # --- Auth Methods ---
 
     async def get_password_hint(self) -> str:
-        if not self.client:
-            return ""
         try:
             pwd_info = await self.client(GetPasswordRequest())
             return pwd_info.hint if pwd_info and pwd_info.hint else "No hint provided"
@@ -316,8 +299,6 @@ class TelethonAdapter(ChatRepository):
     ):
         async with self._connect_lock:
             self._ensure_login_current(is_current)
-            if not self.client:
-                raise RuntimeError("Client not initialized")
 
             try:
                 logger.info("2fa_attempt")
@@ -343,8 +324,6 @@ class TelethonAdapter(ChatRepository):
     ) -> str:
         async with self._connect_lock:
             self._ensure_login_current(is_current)
-            if not self.client:
-                raise RuntimeError("Client not initialized")
 
             try:
                 if not self.client.is_connected():

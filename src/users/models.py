@@ -5,8 +5,6 @@ from typing import Optional
 @dataclass
 class User:
     id: int = 1
-    api_id: Optional[int] = None
-    api_hash: Optional[str] = None
     username: Optional[str] = None
     session_string: Optional[str] = None
     telegram_id: Optional[int] = None
@@ -25,9 +23,7 @@ class User:
 
     # AI configuration
     ai_provider: Optional[str] = None
-    ai_model: Optional[str] = None
-    ai_api_key: Optional[str] = None
     ai_prompt: Optional[str] = None
 
     def is_authenticated(self) -> bool:
-        return bool(self.session_string and self.api_id and self.api_hash)
+        return bool(self.session_string)

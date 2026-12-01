@@ -1,7 +1,6 @@
 import json
 from typing import Any, Optional
 
-from src.config import get_settings
 from src.infrastructure.db import BaseSqliteRepository
 from src.infrastructure.security import CryptoManager
 from src.rules.models import Rule
@@ -23,17 +22,13 @@ class SqliteUserRepository(BaseSqliteRepository, UserRepository):
             "autoread_regex",
             "debug_mode",
             "ai_provider",
-            "ai_model",
-            "ai_api_key",
             "ai_prompt",
         }
     )
-    _SECRET_FIELDS = frozenset({"session_string", "ai_api_key"})
 
     def __init__(self, db_path: str = "data.db"):
         super().__init__(db_path)
         self.crypto = CryptoManager()
-        self.settings = get_settings()
 
     async def get_user(self, user_id: int = 1) -> Optional[User]:
         def _fetch():
@@ -43,7 +38,7 @@ class SqliteUserRepository(BaseSqliteRepository, UserRepository):
                     SELECT id, username, session_string, telegram_id,
                            autoread_service_messages, autoread_polls, autoread_self,
                            autoread_bots, autoread_regex, is_premium, debug_mode,
-                           ai_provider, ai_model, ai_api_key, ai_prompt
+                           ai_provider, ai_prompt
                     FROM users WHERE id = ?
                 """,
                     (user_id,),
@@ -53,8 +48,6 @@ class SqliteUserRepository(BaseSqliteRepository, UserRepository):
                 if row:
                     return User(
                         id=row["id"],
-                        api_id=self.settings.TG_API_ID,
-                        api_hash=self.settings.TG_API_HASH,
                         username=row["username"],
                         session_string=self.crypto.decrypt(row["session_string"]),
                         telegram_id=row["telegram_id"],
@@ -68,8 +61,6 @@ class SqliteUserRepository(BaseSqliteRepository, UserRepository):
                         is_premium=bool(row["is_premium"]),
                         debug_mode=bool(row["debug_mode"]),
                         ai_provider=row["ai_provider"],
-                        ai_model=row["ai_model"],
-                        ai_api_key=self.crypto.decrypt(row["ai_api_key"]),
                         ai_prompt=row["ai_prompt"],
                     )
                 return None
@@ -90,7 +81,6 @@ class SqliteUserRepository(BaseSqliteRepository, UserRepository):
 
     async def create_user(self, user: User) -> None:
         enc_session = self.crypto.encrypt(user.session_string)
-        enc_ai_key = self.crypto.encrypt(user.ai_api_key)
 
         def _create():
             with self._connect() as conn:
@@ -100,8 +90,8 @@ class SqliteUserRepository(BaseSqliteRepository, UserRepository):
                         id, username, session_string, telegram_id,
                         autoread_service_messages, autoread_polls, autoread_self,
                         autoread_bots, autoread_regex, is_premium, debug_mode,
-                        ai_provider, ai_model, ai_api_key, ai_prompt
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ai_provider, ai_prompt
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         user.id,
@@ -116,8 +106,6 @@ class SqliteUserRepository(BaseSqliteRepository, UserRepository):
                         int(user.is_premium),
                         int(user.debug_mode),
                         user.ai_provider,
-                        user.ai_model,
-                        enc_ai_key,
                         user.ai_prompt,
                     ),
                 )
@@ -129,10 +117,9 @@ class SqliteUserRepository(BaseSqliteRepository, UserRepository):
     ) -> bool:
         if not fields or not fields.keys() <= self._UPDATE_FIELDS:
             raise ValueError("Invalid user fields")
-        values = {
-            name: self.crypto.encrypt(value) if name in self._SECRET_FIELDS else value
-            for name, value in fields.items()
-        }
+        values = dict(fields)
+        if "session_string" in values:
+            values["session_string"] = self.crypto.encrypt(values["session_string"])
 
         def _update() -> bool:
             with self._connect() as conn:
@@ -162,15 +149,12 @@ class SqliteUserRepository(BaseSqliteRepository, UserRepository):
         *,
         expected_session: Optional[str],
     ) -> bool:
-        allowed = (
-            self._UPDATE_FIELDS
-            - self._SECRET_FIELDS
-            - {
-                "username",
-                "is_premium",
-                "telegram_id",
-            }
-        )
+        allowed = self._UPDATE_FIELDS - {
+            "session_string",
+            "username",
+            "is_premium",
+            "telegram_id",
+        }
         if not fields.keys() <= allowed or any(
             rule.user_id != user_id for rule in rules
         ):

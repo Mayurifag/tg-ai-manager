@@ -171,6 +171,8 @@ class TranscriptStream(unittest.IsolatedAsyncioTestCase):
 
         html = await page.get_data(as_text=True)
         self.assertEqual(page.status_code, 200, html)
+        self.assertNotIn("hover-reaction", html)
+        self.assertIn('class="reaction-pill', html)
         video = re.search(r'<video class="message-sticker"[^>]*>', html).group()
         self.assertIn(" autoplay", video)
         self.assertNotIn(" controls", video)

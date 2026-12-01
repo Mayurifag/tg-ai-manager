@@ -230,7 +230,6 @@ class MessageParser:
         is_voice = False
         audio_title = None
         audio_performer = None
-        audio_duration = None
 
         is_poll = False
         poll_question = None
@@ -306,7 +305,6 @@ class MessageParser:
                         is_voice = getattr(attr, "voice", False)
                         audio_title = getattr(attr, "title", None)
                         audio_performer = getattr(attr, "performer", None)
-                        audio_duration = getattr(attr, "duration", None)
                     elif isinstance(attr, DocumentAttributeFilename):
                         file_name = attr.file_name
                 is_video = not is_gif and (
@@ -440,7 +438,6 @@ class MessageParser:
             is_voice=is_voice,
             audio_title=audio_title,
             audio_performer=audio_performer,
-            audio_duration=audio_duration,
             is_poll=is_poll,
             poll_question=poll_question,
             poll_options=poll_options,

@@ -206,7 +206,6 @@
 }
 
 /* Hover Actions */
-.hover-reaction,
 .debug-process {
   position: absolute;
   bottom: -15px;
@@ -228,23 +227,15 @@
   border: 0;
 }
 
-.hover-reaction {
-  right: -25px;
-}
 .debug-process {
-  right: -60px;
+  right: -25px;
   font-size: 0.9rem;
   color: #aaa;
 }
 
-.message-row.outgoing .hover-reaction {
-  right: auto;
-  left: -25px;
-}
-
 .message-row.outgoing .debug-process {
   right: auto;
-  left: -60px;
+  left: -25px;
 }
 
 @media (max-width: 800px) {
@@ -252,36 +243,22 @@
     min-width: 75px;
   }
 
-  .message-row .hover-reaction,
   .message-row .debug-process {
     right: auto;
   }
 
-  .message-row.outgoing .hover-reaction,
-  .message-row.incoming .hover-reaction {
-    left: 0;
-  }
-
   .message-row.outgoing .debug-process,
   .message-row.incoming .debug-process {
-    left: 35px;
+    left: 0;
   }
 }
 
-.hover-reaction img.emoji {
-  width: 18px;
-  height: 18px;
-}
-
-.message-bubble:hover .hover-reaction,
 .message-bubble:hover .debug-process,
-.message-bubble:focus-within .hover-reaction,
 .message-bubble:focus-within .debug-process {
   opacity: 1;
   transform: translateY(-5px);
 }
 
-.hover-reaction:hover,
 .debug-process:hover {
   transform: scale(1.1) translateY(-5px);
   background: #333;

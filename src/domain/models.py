@@ -26,7 +26,6 @@ class Chat:
     name: str
     unread_count: int
     type: ChatType
-    unread_topics_count: Optional[int] = None
     last_message_preview: Optional[str] = None
     image_url: Optional[str] = None
     icon_emoji: Optional[str] = None
@@ -108,7 +107,6 @@ class Message:
     is_voice: bool = False
     audio_title: Optional[str] = None
     audio_performer: Optional[str] = None
-    audio_duration: Optional[int] = None  # Seconds
     # Poll fields
     is_poll: bool = False
     poll_question: Optional[str] = None

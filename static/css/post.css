@@ -265,7 +265,6 @@ video.message-sticker {
   .message-row.outgoing .message-bubble {
     max-width: 90%;
   }
-  .hover-reaction,
   .debug-process {
     position: static;
     display: inline-flex;
@@ -273,7 +272,6 @@ video.message-sticker {
     margin-top: 0.35rem;
     box-shadow: none;
   }
-  .message-bubble:hover .hover-reaction,
   .message-bubble:hover .debug-process {
     transform: none;
   }

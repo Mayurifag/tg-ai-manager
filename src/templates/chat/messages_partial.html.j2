@@ -127,7 +127,6 @@
         {% endif %}
 
         {% if not msg.album_parts %}{{ render_reactions(msg) }}{% endif %}
-        <button type="button" class="hover-reaction" data-msg-id="{{ msg.id }}" data-emoji="💩" aria-label="React with 💩" title="React with 💩">💩</button>
         {% if current_user and current_user.debug_mode %}<button type="button" class="debug-process" onclick="debugProcessMessage(this, {{ msg.id }})" aria-label="Dry run rules" title="Dry run rules">⚙️</button>{% endif %}
         <time class="time local-time" datetime="{{ msg.date.isoformat() }}" data-timestamp="{{ msg.date.isoformat() }}"></time>
     </div>
