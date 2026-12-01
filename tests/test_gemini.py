@@ -119,6 +119,101 @@ class GeminiSDKCompatibility(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(gemini.calls, 2)
         self.assertEqual(facts[0].slot, "city")
 
+    async def test_extraction_omits_invalid_fact_fields_after_retry(self):
+        message = {
+            "id": 1,
+            "text": "I live in Lyon.",
+            "date": "2026-01-01",
+            "speaker": "peer",
+            "forwarded": False,
+        }
+
+        class Gemini:
+            def __init__(self):
+                self.calls = 0
+
+            async def generate_json(self, *args, **kwargs):
+                self.calls += 1
+                return [
+                    extracted_fact(
+                        message,
+                        message["text"],
+                        slot="Invalid Slot",
+                    )
+                ]
+
+        gemini = Gemini()
+        with patch("src.brief.extraction.prompt", side_effect=lambda name: name):
+            facts = await extract(gemini, [message], [], [])
+
+        self.assertEqual(gemini.calls, 2)
+        self.assertEqual(facts, [])
+
+    async def test_extraction_omits_a_fact_without_a_new_source_after_retry(self):
+        context = {
+            "id": 1,
+            "text": "I used to live in Lyon.",
+            "date": "2025-01-01",
+            "speaker": "peer",
+            "forwarded": False,
+        }
+        message = {
+            "id": 2,
+            "text": "That was a long time ago.",
+            "date": "2026-01-01",
+            "speaker": "peer",
+            "forwarded": False,
+        }
+
+        class Gemini:
+            def __init__(self):
+                self.calls = 0
+
+            async def generate_json(self, *args, **kwargs):
+                self.calls += 1
+                return [extracted_fact(context, context["text"])]
+
+        gemini = Gemini()
+        with patch("src.brief.extraction.prompt", side_effect=lambda name: name):
+            facts = await extract(gemini, [message], [context], [])
+
+        self.assertEqual(gemini.calls, 2)
+        self.assertEqual(facts, [])
+
+    async def test_extraction_omits_invalid_replacement_links_after_retry(self):
+        message = {
+            "id": 3,
+            "text": "I moved to Lyon.",
+            "date": "2026-01-01",
+            "speaker": "peer",
+            "forwarded": False,
+        }
+        prior = [
+            {"id": 1, "source_last": 1, "subject": "peer", "slot": "city"},
+            {"id": 2, "source_last": 2, "subject": "me", "slot": "city"},
+        ]
+
+        class Gemini:
+            def __init__(self):
+                self.calls = 0
+
+            async def generate_json(self, *args, **kwargs):
+                self.calls += 1
+                return [
+                    extracted_fact(
+                        message,
+                        message["text"],
+                        replaces=[row["id"] for row in prior],
+                    )
+                ]
+
+        gemini = Gemini()
+        with patch("src.brief.extraction.prompt", side_effect=lambda name: name):
+            facts = await extract(gemini, [message], [], prior)
+
+        self.assertEqual(gemini.calls, 2)
+        self.assertEqual(facts[0].replaces, (1,))
+
     async def test_extraction_retries_a_transient_server_error(self):
         message = {
             "id": 1,

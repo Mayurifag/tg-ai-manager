@@ -182,6 +182,9 @@ async def extract(
             fresh,
             prior_by_id,
             supplied,
+            omit_invalid_fields=True,
+            omit_unanchored=True,
+            omit_invalid_replacements=True,
         )
 
 
@@ -190,6 +193,10 @@ def _facts_from_result(
     fresh: dict[int, dict],
     prior_by_id: dict[int, dict],
     supplied: dict[int, dict],
+    *,
+    omit_invalid_fields: bool = False,
+    omit_unanchored: bool = False,
+    omit_invalid_replacements: bool = False,
 ) -> list[Fact]:
     if not isinstance(result, list) or len(result) > MAX_FACTS:
         raise ValueError("Invalid fact list")
@@ -222,6 +229,8 @@ def _facts_from_result(
             or not _key(item["value_key"])
             or not valid_text(item["text"], 360)
         ):
+            if omit_invalid_fields:
+                continue
             raise ValueError("Invalid fact fields")
         sources = item["sources"]
         if not isinstance(sources, list) or not 1 <= len(sources) <= 3:
@@ -252,6 +261,8 @@ def _facts_from_result(
         source_last = max(evidence)
         primary = fresh.get(source_last)
         if primary is None or (primary["forwarded"] and kind != "forwarded"):
+            if omit_unanchored:
+                continue
             raise ValueError("Fact lacks a valid new primary source")
         slot = item["slot"]
         profile_value = item["profile_value"]
@@ -293,16 +304,19 @@ def _facts_from_result(
             or ((replaces or local) and kind not in UPDATE_KINDS)
         ):
             raise ValueError("Invalid fact replacement")
-        for id in replaces:
-            old = prior_by_id[id]
-            if (
-                old["source_last"] >= source_last
-                or old["slot"] != slot
-                or old["subject"] != subject
-            ):
+        valid_replacements = [
+            id
+            for id in replaces
+            if prior_by_id[id]["source_last"] < source_last
+            and prior_by_id[id]["slot"] == slot
+            and prior_by_id[id]["subject"] == subject
+        ]
+        if len(valid_replacements) != len(replaces):
+            if not omit_invalid_replacements:
                 raise ValueError(
                     "Fact replacement has a different scope or no newer source"
                 )
+            replaces = valid_replacements
         facts.append(
             Fact(
                 section,
