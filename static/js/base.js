@@ -37,7 +37,22 @@ window.TG.escapeHtml = function (value) {
     .replace(/'/g, "&#039;");
 };
 
+window.renderCustomEmojis = function (container) {
+  for (const element of container.querySelectorAll("tg-emoji[emoji-id]")) {
+    const documentId = element.getAttribute("emoji-id");
+    if (!/^\d{1,20}$/.test(documentId)) continue;
+    const image = document.createElement("img");
+    image.className = "custom-emoji";
+    image.alt = element.textContent;
+    image.loading = "lazy";
+    image.decoding = "async";
+    image.src = window.TG.accountPath(`/media/custom_emoji/${documentId}`);
+    element.replaceWith(image);
+  }
+};
+
 window.parseAppleEmojis = function (container) {
+  window.renderCustomEmojis(container);
   window.twemoji?.parse(container, {
     callback: function (icon) {
       const points = icon.split("-");
@@ -71,7 +86,11 @@ document.addEventListener(
   "error",
   (event) => {
     const image = event.target;
-    if (image instanceof HTMLImageElement && image.classList.contains("emoji"))
+    if (
+      image instanceof HTMLImageElement &&
+      (image.classList.contains("emoji") ||
+        image.classList.contains("custom-emoji"))
+    )
       image.replaceWith(image.alt);
     else if (
       image instanceof HTMLImageElement &&

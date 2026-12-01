@@ -11,8 +11,16 @@ from telethon import types
 
 from src.adapters.telegram.event_handlers import EventHandlers
 from src.adapters.telegram.media import MediaManager
+from src.adapters.telegram.message_parser import MessageParser
 from src.application.interactors import ChatInteractor
-from src.domain.models import Chat, ChatType, MediaContent, Message, SystemEvent
+from src.domain.models import (
+    Chat,
+    ChatType,
+    MediaContent,
+    Message,
+    Reaction,
+    SystemEvent,
+)
 from src.web import create_app
 
 
@@ -148,6 +156,49 @@ class TranscriptStream(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await poster.get_data(), b"\xff\xd8poster\xff\xd9")
         interactor.get_media.assert_awaited_once_with(42, 2, size_type="poster")
 
+    async def test_video_sticker_autoplays_with_custom_reaction_fallback(self):
+        sticker = self.message(2, "")
+        sticker.has_media = True
+        sticker.is_sticker = True
+        sticker.is_video = True
+        sticker.sticker_emoji = "🌟"
+        sticker.reactions = [Reaction("⭐", 1, False, 5217979398820499845)]
+        self.messages = [sticker]
+
+        async with self.app.test_app():
+            page = await self.app.test_client().get("/chat/42")
+
+        html = await page.get_data(as_text=True)
+        self.assertEqual(page.status_code, 200, html)
+        self.assertRegex(
+            html,
+            r'<video class="message-sticker"[^>]*\bautoplay\b',
+        )
+        self.assertIn(
+            'class="custom-emoji" '
+            'src="/media/custom_emoji/5217979398820499845" alt="⭐"',
+            html,
+        )
+
+    def test_custom_emoji_entity_survives_message_sanitizing(self):
+        text = MessageParser(None, None)._extract_text(
+            SimpleNamespace(
+                message="🙂",
+                entities=[
+                    types.MessageEntityCustomEmoji(
+                        offset=0,
+                        length=2,
+                        document_id=5217979398820499845,
+                    )
+                ],
+            )
+        )
+
+        self.assertEqual(
+            text,
+            '<tg-emoji emoji-id="5217979398820499845">🙂</tg-emoji>',
+        )
+
     async def test_edit_revision_in_transcript_and_live_edit(self):
         current = self.messages[0]
         current.edit_date = datetime(2026, 11, 23, 12, 2, tzinfo=UTC)
@@ -224,3 +275,37 @@ class VideoPoster(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(poster.data, b"\xff\xd8poster\xff\xd9")
         self.assertEqual(poster.mime_type, "image/jpeg")
         self.assertEqual(client.thumbs, [message.media.document.thumbs[0]])
+
+    async def test_custom_emoji_downloads_a_static_thumbnail(self):
+        document = SimpleNamespace(
+            mime_type="application/x-tgsticker",
+            thumbs=[types.PhotoSize("m", 100, 100, 12)],
+        )
+
+        class Client:
+            def __init__(self):
+                self.request = None
+                self.thumbs = []
+
+            async def __call__(self, request):
+                self.request = request
+                return [document]
+
+            async def download_media(self, media, *, file, thumb=None):
+                self.thumbs.append(thumb)
+                file.write(b"\xff\xd8emoji\xff\xd9")
+                return file
+
+        client = Client()
+        media = MediaManager(client)
+        self.addAsyncCleanup(media.close)
+
+        emoji = await media.get_custom_emoji_media(5217979398820499845)
+
+        self.assertEqual(
+            client.request.document_id,
+            [5217979398820499845],
+        )
+        self.assertEqual(client.thumbs, [document.thumbs[0]])
+        self.assertEqual(emoji.data, b"\xff\xd8emoji\xff\xd9")
+        self.assertEqual(emoji.mime_type, "image/jpeg")

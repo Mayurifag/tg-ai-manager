@@ -4,7 +4,7 @@
     <button type="button" class="reaction-pill {{ 'chosen' if r.is_chosen else '' }}"
         data-msg-id="{{ msg.id }}" data-emoji="{{ r.custom_emoji_id if r.custom_emoji_id else r.emoji }}"
         aria-pressed="{{ 'true' if r.is_chosen else 'false' }}" aria-label="React {% if album_index %}to album item {{ album_index }} {% endif %}with {{ r.emoji }}">
-        {% if r.custom_emoji_id %}<img src="{{ media_root }}/custom_emoji/{{ r.custom_emoji_id }}" alt="" loading="lazy">
+        {% if r.custom_emoji_id %}<img class="custom-emoji" src="{{ media_root }}/custom_emoji/{{ r.custom_emoji_id }}" alt="{{ r.emoji }}" loading="lazy">
         {% else %}<span>{{ r.emoji }}</span>{% endif %}
         <span class="reaction-count">{{ r.count }}</span>
     </button>
@@ -28,7 +28,7 @@
 
 {% macro render_sticker(msg) %}
     {% if msg.is_video %}
-    <video class="message-sticker" width="240" controls playsinline muted loop preload="none" poster="{{ media_root }}/{{ chat_id }}/{{ msg.id }}/poster" aria-label="{{ msg.sticker_emoji or 'Animated sticker' }}" src="{{ media_root }}/stream/{{ chat_id }}/{{ msg.id }}"></video>
+    <video class="message-sticker" width="240" controls autoplay playsinline muted loop preload="none" poster="{{ media_root }}/{{ chat_id }}/{{ msg.id }}/poster" aria-label="{{ msg.sticker_emoji or 'Animated sticker' }}" src="{{ media_root }}/stream/{{ chat_id }}/{{ msg.id }}"></video>
     {% else %}
     <img class="message-sticker" src="{{ media_root }}/{{ chat_id }}/{{ msg.id }}" loading="lazy" alt="{{ msg.sticker_emoji or 'Sticker' }}">
     {% endif %}

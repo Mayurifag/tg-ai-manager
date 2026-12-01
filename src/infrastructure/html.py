@@ -14,6 +14,7 @@ _ALLOWED_TAGS = {
     "pre",
     "s",
     "strong",
+    "tg-emoji",
     "u",
 }
 _ALLOWED_SCHEMES = {"http", "https", "tg"}
@@ -41,6 +42,25 @@ class _Sanitizer(HTMLParser):
                 self.parts.append(f'<a href="{html_escape(href, quote=True)}">')
             else:
                 self.parts.append("<a>")
+            return
+        if tag == "tg-emoji":
+            emoji_id = next(
+                (
+                    value
+                    for name, value in attrs
+                    if name.lower() == "emoji-id" and value
+                ),
+                None,
+            )
+            if (
+                emoji_id
+                and emoji_id.isascii()
+                and emoji_id.isdecimal()
+                and len(emoji_id) <= 20
+            ):
+                self.parts.append(f'<tg-emoji emoji-id="{emoji_id}">')
+            else:
+                self.parts.append("<tg-emoji>")
             return
         self.parts.append(f"<{tag}>")
 

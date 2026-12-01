@@ -73,6 +73,45 @@ async def _download_bytes(
         return output.getvalue() if result is not None else None
 
 
+def _document_thumbnail(document: Any) -> Any:
+    return max(
+        (
+            thumbnail
+            for thumbnail in (getattr(document, "thumbs", None) or [])
+            if isinstance(
+                thumbnail,
+                (
+                    PhotoCachedSize,
+                    PhotoSize,
+                    PhotoSizeProgressive,
+                    PhotoStrippedSize,
+                ),
+            )
+        ),
+        key=lambda thumbnail: (
+            getattr(thumbnail, "w", 0) * getattr(thumbnail, "h", 0),
+            getattr(thumbnail, "size", 0),
+        ),
+        default=None,
+    )
+
+
+def _thumbnail_selector(thumbnail: Any) -> Any:
+    return thumbnail.type if isinstance(thumbnail, PhotoSizeProgressive) else thumbnail
+
+
+def _image_mime_type(data: bytes) -> Optional[str]:
+    if data.startswith(b"\xff\xd8"):
+        return "image/jpeg"
+    if data.startswith(b"\x89PNG"):
+        return "image/png"
+    if data.startswith(b"GIF8"):
+        return "image/gif"
+    if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
 class _StreamLease:
     """Own a stream slot even if the response is closed before iteration."""
 
@@ -502,35 +541,13 @@ class MediaManager:
                 if isinstance(media, MessageMediaDocument):
                     document = media.document
                     if size_type == "poster":
-                        thumbnails = [
-                            thumb
-                            for thumb in (getattr(document, "thumbs", None) or [])
-                            if isinstance(
-                                thumb,
-                                (
-                                    PhotoCachedSize,
-                                    PhotoSize,
-                                    PhotoSizeProgressive,
-                                    PhotoStrippedSize,
-                                ),
-                            )
-                        ]
-                        if not thumbnails:
+                        thumbnail = _document_thumbnail(document)
+                        if thumbnail is None:
                             return None
-                        thumbnail = max(
-                            thumbnails,
-                            key=lambda thumb: (
-                                getattr(thumb, "w", 0) * getattr(thumb, "h", 0),
-                                getattr(thumb, "size", 0),
-                            ),
-                        )
-                        selector = (
-                            thumbnail.type
-                            if isinstance(thumbnail, PhotoSizeProgressive)
-                            else thumbnail
-                        )
                         data = await _download_bytes(
-                            self.client.download_media, current, thumb=selector
+                            self.client.download_media,
+                            current,
+                            thumb=_thumbnail_selector(thumbnail),
                         )
                         if isinstance(data, bytes) and data:
                             return MediaContent(data=data, mime_type="image/jpeg")
@@ -676,11 +693,30 @@ class MediaManager:
                 )
                 if documents:
                     document = documents[0]
-                    data = await _download_bytes(self.client.download_media, document)
-                    if isinstance(data, bytes) and data:
+                    mime_type = document.mime_type or "application/octet-stream"
+                    if mime_type in {
+                        "image/gif",
+                        "image/jpeg",
+                        "image/png",
+                        "image/webp",
+                    }:
+                        data = await _download_bytes(
+                            self.client.download_media, document
+                        )
+                    else:
+                        thumbnail = _document_thumbnail(document)
+                        if thumbnail is None:
+                            return None
+                        data = await _download_bytes(
+                            self.client.download_media,
+                            document,
+                            thumb=_thumbnail_selector(thumbnail),
+                        )
+                        mime_type = _image_mime_type(data or b"") or ""
+                    if isinstance(data, bytes) and data and mime_type:
                         return MediaContent(
                             data=data,
-                            mime_type=document.mime_type or "application/octet-stream",
+                            mime_type=mime_type,
                         )
             except MediaBusy, MediaTooLarge, TelegramUnavailable:
                 raise

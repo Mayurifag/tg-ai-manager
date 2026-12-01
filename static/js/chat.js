@@ -1101,7 +1101,7 @@ function renderReactions(target, msgId, reactions) {
     const emojiVal = r.custom_emoji_id || r.emoji;
     let innerContent = "";
     if (r.custom_emoji_id) {
-      innerContent = `<img src="${window.TG.accountPath("/media/custom_emoji/")}${window.TG.escapeHtml(r.custom_emoji_id)}" alt="" loading="lazy">`;
+      innerContent = `<img class="custom-emoji" src="${window.TG.accountPath("/media/custom_emoji/")}${window.TG.escapeHtml(r.custom_emoji_id)}" alt="${window.TG.escapeHtml(r.emoji)}" loading="lazy">`;
     } else {
       innerContent = `<span>${window.TG.escapeHtml(r.emoji)}\uFE0F</span>`;
     }

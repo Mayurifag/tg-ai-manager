@@ -29,12 +29,14 @@ body {
   color: var(--text-primary);
 }
 
-img.emoji {
+img.emoji,
+img.custom-emoji {
   height: 1.2em;
   width: 1.2em;
   margin: 0 0.05em 0 0.1em;
   vertical-align: -0.1em;
   display: inline-block;
+  object-fit: contain;
 }
 
 .app-container {
