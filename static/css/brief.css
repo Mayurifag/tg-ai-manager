@@ -94,6 +94,10 @@
   overflow-wrap: anywhere;
 }
 
+.brief-fact-text {
+  white-space: pre-wrap;
+}
+
 .brief-fact + .brief-fact {
   border-top: 1px solid var(--surface-border);
 }
@@ -127,6 +131,16 @@
 .brief-fact-actions {
   display: flex;
   flex-wrap: wrap;
+  gap: 0.35rem;
+  margin-top: 0.45rem;
+}
+
+.brief-fact-editor {
+  margin-top: 0.45rem;
+}
+
+.brief-fact-editor-actions {
+  display: flex;
   gap: 0.35rem;
 }
 
@@ -217,17 +231,6 @@
 
 #brief-drafts li + li {
   margin-top: 0.7rem;
-}
-
-.brief-message-action {
-  font-size: 0.75rem;
-  margin-top: 0.35rem;
-}
-
-.album-item .brief-message-action {
-  position: absolute;
-  top: 0;
-  right: 0.35rem;
 }
 
 #brief-toggle,

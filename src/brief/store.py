@@ -22,7 +22,8 @@ EMPTY_SCAN = dict(
     retry_at=None,
 )
 DISPLAY_FACT = """
-    f.id, f.text, f.section, f.subject, f.speaker, f.kind, f.owner,
+    f.id, COALESCE(f.correction, f.text) AS text,
+    f.section, f.subject, f.speaker, f.kind, f.owner,
     f.pinned, f.correction, f.superseded_by,
     f.expires_on<date('now') AS expired
 """
@@ -326,7 +327,8 @@ class BriefStore(BaseSqliteRepository):
         def read():
             with self._connect() as db:
                 rows = db.execute(
-                    """SELECT id, section, subject, slot, value_key, kind, owner, text, source_last, expires_on
+                    """SELECT id, section, subject, slot, value_key, kind, owner,
+                              COALESCE(correction, text) AS text, source_last, expires_on
                        FROM brief_facts
                        WHERE account_id=? AND peer_id=? AND superseded_by IS NULL AND text IS NOT NULL""",
                     scope,
@@ -401,12 +403,12 @@ class BriefStore(BaseSqliteRepository):
                 rows = db.execute(
                     f"""WITH candidates AS (
                            SELECT id, pinned, source_last, CASE
-                               WHEN superseded_by IS NOT NULL OR kind='resolved'
-                                   OR expires_on<date('now') THEN 'kept'
-                               WHEN section='follow_up' AND owner='me'
-                                   AND kind IN ('asserted', 'plan') AND correction IS NULL
-                                   AND NOT ({DISPUTED}) THEN 'owed'
-                               ELSE section END AS category
+                                WHEN superseded_by IS NOT NULL OR kind='resolved'
+                                    OR expires_on<date('now') THEN 'kept'
+                                WHEN section='follow_up' AND owner='me'
+                                    AND kind IN ('asserted', 'plan')
+                                    AND NOT ({DISPUTED}) THEN 'owed'
+                                ELSE section END AS category
                            FROM brief_facts f
                            WHERE account_id=? AND peer_id=? AND text IS NOT NULL
                               AND (pinned OR correction IS NOT NULL OR (
@@ -461,15 +463,16 @@ class BriefStore(BaseSqliteRepository):
         def read():
             with self._connect() as db:
                 rows = db.execute(
-                    f"""SELECT f.id, f.text, f.slot, f.value_key, f.section, f.subject, f.owner,
+                    f"""SELECT f.id, COALESCE(f.correction, f.text) AS text,
+                               f.slot, f.value_key, f.section, f.subject, f.owner,
                                f.source_last, e.date, e.quote, f.expires_on
-                        FROM brief_facts f JOIN brief_evidence e
-                            ON e.fact_id=f.id AND e.msg_id=f.source_last
-                        WHERE f.account_id=? AND f.peer_id=? AND f.source_last<=?
-                          AND f.text IS NOT NULL AND f.correction IS NULL AND f.superseded_by IS NULL
-                          AND f.kind IN ('asserted', 'plan', 'event')
-                          AND (f.expires_on IS NULL OR f.expires_on>=date('now'))
-                          AND NOT ({DISPUTED})""",
+                         FROM brief_facts f JOIN brief_evidence e
+                             ON e.fact_id=f.id AND e.msg_id=f.source_last
+                         WHERE f.account_id=? AND f.peer_id=? AND f.source_last<=?
+                           AND f.text IS NOT NULL AND f.superseded_by IS NULL
+                           AND f.kind IN ('asserted', 'plan', 'event')
+                           AND (f.expires_on IS NULL OR f.expires_on>=date('now'))
+                           AND NOT ({DISPUTED})""",
                     (*scope, context["target"]["id"]),
                 )
                 return relevant_facts(context, rows)
@@ -511,13 +514,21 @@ class BriefStore(BaseSqliteRepository):
                         db.execute(
                             "DELETE FROM brief_evidence WHERE fact_id=?", (fact_id,)
                         )
-                else:
-                    column = {"pin": "pinned", "correct": "correction"}[action]
+                elif action == "pin":
                     updated = db.execute(
-                        f"""UPDATE brief_facts SET {column}=?
+                        """UPDATE brief_facts SET pinned=?
                             WHERE account_id=? AND peer_id=? AND id=? AND text IS NOT NULL""",
                         (value, *scope, fact_id),
                     ).rowcount
+                elif action == "edit":
+                    updated = db.execute(
+                        """UPDATE brief_facts
+                           SET correction=CASE WHEN text=? THEN NULL ELSE ? END
+                           WHERE account_id=? AND peer_id=? AND id=? AND text IS NOT NULL""",
+                        (value, value, *scope, fact_id),
+                    ).rowcount
+                else:
+                    raise ValueError("Unknown fact action")
                 return bool(updated)
 
         if action == "remove":

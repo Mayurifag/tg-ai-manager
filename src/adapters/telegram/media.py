@@ -12,6 +12,10 @@ from telethon.tl.types import (
     DocumentAttributeSticker,
     MessageMediaDocument,
     MessageMediaPhoto,
+    PhotoCachedSize,
+    PhotoSize,
+    PhotoSizeProgressive,
+    PhotoStrippedSize,
 )
 
 from src.adapters.telegram.query_errors import unavailable
@@ -307,7 +311,7 @@ class MediaManager:
             # An evicted generation may still be observed by an in-flight lookup.
             self._message_generation_epoch += 1
         self._messages.pop((chat_id, message_id), None)
-        for size_type in ("preview", "full"):
+        for size_type in ("preview", "full", "poster"):
             self._invalidate(("media", chat_id, message_id, size_type))
 
     def invalidate_all_messages(self) -> None:
@@ -497,6 +501,40 @@ class MediaManager:
                     return None
                 if isinstance(media, MessageMediaDocument):
                     document = media.document
+                    if size_type == "poster":
+                        thumbnails = [
+                            thumb
+                            for thumb in (getattr(document, "thumbs", None) or [])
+                            if isinstance(
+                                thumb,
+                                (
+                                    PhotoCachedSize,
+                                    PhotoSize,
+                                    PhotoSizeProgressive,
+                                    PhotoStrippedSize,
+                                ),
+                            )
+                        ]
+                        if not thumbnails:
+                            return None
+                        thumbnail = max(
+                            thumbnails,
+                            key=lambda thumb: (
+                                getattr(thumb, "w", 0) * getattr(thumb, "h", 0),
+                                getattr(thumb, "size", 0),
+                            ),
+                        )
+                        selector = (
+                            thumbnail.type
+                            if isinstance(thumbnail, PhotoSizeProgressive)
+                            else thumbnail
+                        )
+                        data = await _download_bytes(
+                            self.client.download_media, current, thumb=selector
+                        )
+                        if isinstance(data, bytes) and data:
+                            return MediaContent(data=data, mime_type="image/jpeg")
+                        return None
                     sticker = any(
                         isinstance(attr, DocumentAttributeSticker)
                         for attr in getattr(document, "attributes", [])

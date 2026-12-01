@@ -421,21 +421,56 @@ class PrivateBrief(unittest.IsolatedAsyncioTestCase):
 
         self.respond = guided
         guided_result = await self.api(
-            "/drafts", body={"msg_id": 10, "intent": "Saturday after 6, casual"}
+            "/drafts", body={"intent": "Saturday after 6, casual"}
         )
         self.assertEqual(len(guided_result["drafts"]), 2)
         await self.api("/drafts", body={"intent": "x" * 501}, status=400)
+        await self.api("/drafts", body={"msg_id": 10}, status=400)
         self.respond = respond
         self.assertEqual((await self.api("/memory"))["scan"]["cursor"], 0)
         self.assertEqual(self.telegram.pages, [])
         wait_for_switch = True
         async with asyncio.TaskGroup() as group, asyncio.timeout(3):
-            group.create_task(self.api("/drafts", body={"msg_id": 10}, status=409))
+            group.create_task(self.api("/drafts", body={}, status=409))
             await blocked.wait()
             self.set_account(2)
             release.set()
         await self.api("", token="account-1", status=409)
         self.assertEqual((await self.api(""))["profile"], {})
+
+    async def test_edited_fact_keeps_its_quote_and_informs_drafts(self):
+        self.telegram.messages[10] = telegram_message(10, "I live in Lyon")
+
+        async def extract_city(payload):
+            return [claim(payload["new_messages"][0])]
+
+        self.respond = extract_city
+        (fact,) = (await self.scan())["facts"]
+        await self.api(
+            f"/fact/{fact['id']}",
+            body={"action": "edit", "value": "I live in Paris"},
+        )
+
+        (edited,) = (await self.api("/memory"))["facts"]
+        self.assertEqual(edited["text"], "I live in Paris")
+        self.assertEqual(edited["correction"], "I live in Paris")
+        self.assertEqual(edited["sources"][0]["quote"], "I live in Lyon")
+        source = await self.api(f"/source/{fact['id']}/10")
+        self.assertEqual(source["saved"]["quote"], "I live in Lyon")
+
+        self.telegram.messages[20] = telegram_message(20, "How is Paris?")
+
+        async def suggest(payload):
+            self.assertEqual(payload["current_facts"][0]["fact"], "I live in Paris")
+            return ["It's nice", "Pretty good", "I like it", "It's fine", "Great!"]
+
+        self.respond = suggest
+        await self.api("/drafts", body={})
+        await self.api(
+            f"/fact/{fact['id']}",
+            body={"action": "edit", "value": "   "},
+            status=400,
+        )
 
     async def test_gemini_cooldown_does_not_follow_another_account(self):
         self.telegram.messages[10] = telegram_message(10, "Want to try the pool?")

@@ -15,7 +15,7 @@
 {% set frame_width, media_width, media_height = msg.media_geometry %}
 <div class="media-preview-frame" style="--media-width: {{ frame_width }}px; --media-ratio: {{ media_width }} / {{ media_height }}">
     {% if msg.is_video %}
-    <video controls playsinline preload="none"{% if msg.is_animation %} muted loop aria-label="GIF"{% endif %} class="message-video" src="{{ media_root }}/stream/{{ chat_id }}/{{ msg.id }}"></video>
+    <video controls playsinline preload="none" poster="{{ media_root }}/{{ chat_id }}/{{ msg.id }}/poster"{% if msg.is_animation %} muted loop aria-label="GIF"{% endif %} class="message-video" src="{{ media_root }}/stream/{{ chat_id }}/{{ msg.id }}"></video>
     {% elif msg.is_gif %}
     <img src="{{ media_root }}/stream/{{ chat_id }}/{{ msg.id }}" class="inline-media" loading="lazy" alt="GIF">
     {% else %}
@@ -28,7 +28,7 @@
 
 {% macro render_sticker(msg) %}
     {% if msg.is_video %}
-    <video class="message-sticker" width="240" controls playsinline muted loop preload="none" aria-label="{{ msg.sticker_emoji or 'Animated sticker' }}" src="{{ media_root }}/stream/{{ chat_id }}/{{ msg.id }}"></video>
+    <video class="message-sticker" width="240" controls playsinline muted loop preload="none" poster="{{ media_root }}/{{ chat_id }}/{{ msg.id }}/poster" aria-label="{{ msg.sticker_emoji or 'Animated sticker' }}" src="{{ media_root }}/stream/{{ chat_id }}/{{ msg.id }}"></video>
     {% else %}
     <img class="message-sticker" src="{{ media_root }}/{{ chat_id }}/{{ msg.id }}" loading="lazy" alt="{{ msg.sticker_emoji or 'Sticker' }}">
     {% endif %}

@@ -76,6 +76,11 @@ async def get_message_media_full(chat_id: int, msg_id: int):
     return await _media_response(chat_id, msg_id, "full")
 
 
+@media_bp.route("/media/<int(signed=True):chat_id>/<int(signed=True):msg_id>/poster")
+async def get_message_media_poster(chat_id: int, msg_id: int):
+    return await _media_response(chat_id, msg_id, "poster")
+
+
 @media_bp.route("/media/stream/<int(signed=True):chat_id>/<int(signed=True):msg_id>")
 async def stream_document(chat_id: int, msg_id: int):
     adapter = _get_tg_adapter()

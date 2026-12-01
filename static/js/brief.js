@@ -11,8 +11,6 @@
   const replyStatus = document.getElementById("brief-reply-status");
   const suggest = document.getElementById("brief-suggest");
   const intent = document.getElementById("brief-intent");
-  const latest = document.getElementById("brief-latest");
-  let targetId = null;
   const drafts = document.getElementById("brief-drafts");
   const transcript = document.getElementById("messages-container");
   const narrow = matchMedia("(max-width: 1050px)");
@@ -265,20 +263,6 @@
     });
   }
 
-  function selectTarget(id) {
-    if (suggest.disabled) return;
-    targetId = id;
-    latest.hidden = id === null;
-    document.getElementById("brief-target").textContent =
-      id === null
-        ? "Replying to the latest exchange"
-        : `Replying to message #${id}`;
-    drafts.replaceChildren();
-    replyStatus.textContent = "";
-    intent.focus();
-  }
-  latest.addEventListener("click", () => selectTarget(null));
-
   async function generate() {
     if (suggest.disabled) return;
     suggest.disabled = true;
@@ -286,14 +270,10 @@
     drafts.replaceChildren();
     try {
       const result = await api("/drafts", {
-        msg_id: targetId,
         intent: intent.value.trim(),
       });
       renderDrafts(result.drafts);
-      replyStatus.textContent =
-        targetId === null
-          ? "Latest exchange · Best match first"
-          : `Message #${result.msg_id} · Best match first`;
+      replyStatus.textContent = "Latest exchange · Best match first";
     } catch (error) {
       replyStatus.textContent = error.message;
     } finally {
@@ -302,47 +282,6 @@
   }
 
   suggest.addEventListener("click", () => generate());
-
-  function addAction(parent, id) {
-    if (!parent || parent.querySelector(":scope > .brief-message-action"))
-      return;
-    const button = document.createElement("button");
-    button.type = "button";
-    button.className = "brief-button brief-message-action";
-    button.dataset.briefTarget = id;
-    button.textContent = "Draft with Gemini";
-    button.setAttribute(
-      "aria-label",
-      `Draft a reply to message ${id} with Gemini`,
-    );
-    parent.append(button);
-  }
-
-  function addActions(row) {
-    if (!row.matches?.(".message-row")) return;
-    if (row.dataset.groupedId && row.querySelector(".album-item")) {
-      row.querySelectorAll(".album-item").forEach((part) => {
-        if (part.dataset.deleted !== "true")
-          addAction(part, part.dataset.messageId);
-      });
-    } else {
-      addAction(row.querySelector(".message-bubble"), row.dataset.id);
-    }
-  }
-
-  Array.from(transcript.children).forEach(addActions);
-  new MutationObserver((changes) => {
-    for (const change of changes) change.addedNodes.forEach(addActions);
-  }).observe(transcript, { childList: true });
-
-  transcript.addEventListener("click", (event) => {
-    const button = event.target.closest("[data-brief-target]");
-    if (!button) return;
-    const id = Number(button.dataset.briefTarget);
-    if (!Number.isSafeInteger(id) || id <= 0) return;
-    openPanel();
-    selectTarget(id);
-  });
 
   const sections = [
     ["owed", "What do I owe them?"],
@@ -380,15 +319,19 @@
   function factCard(fact, expanded) {
     const item = document.createElement("article");
     item.className = "brief-fact";
+    item.dataset.factId = fact.id;
+    let factText;
     if (fact.owed && fact.sources.length) {
-      const link = textNode("a", fact.text);
-      link.href = window.TG.accountPath(fact.sources[0].link);
-      item.append(link);
+      factText = textNode("a", fact.text);
+      factText.href = window.TG.accountPath(fact.sources[0].link);
     } else {
-      item.append(textNode("div", fact.text));
+      factText = textNode("div", fact.text);
     }
+    factText.className = "brief-fact-text";
+    item.append(factText);
     const labels = [
       fact.pinned && "Pinned",
+      fact.correction && "Edited",
       fact.superseded_by && "Superseded",
       fact.expired && "Past date",
       fact.disputed && !fact.superseded_by && "Unresolved disagreement",
@@ -398,17 +341,12 @@
       fact.owner && `Next: ${actor[fact.owner]}`,
     ].filter(Boolean);
     item.append(textNode("p", labels.join(" · ")));
-    if (fact.correction) {
-      const correction = textNode("p", "Your correction: ");
-      correction.append(textNode("strong", fact.correction));
-      item.append(correction);
-    }
 
     const details = document.createElement("details");
     details.className = "brief-fact-details";
     details.dataset.key = `fact-${fact.id}`;
     details.open = expanded.has(details.dataset.key);
-    details.append(textNode("summary", "Sources and actions"));
+    details.append(textNode("summary", "Sources"));
     for (const evidence of fact.sources) {
       const link = textNode("a", `Open message · ${dateLabel(evidence.date)}`);
       link.href = window.TG.accountPath(evidence.link);
@@ -416,26 +354,69 @@
     }
     const actions = document.createElement("div");
     actions.className = "brief-fact-actions";
-    actions.append(
-      button(fact.pinned ? "Unpin" : "Pin", () =>
-        editFact(fact.id, { action: "pin", value: !fact.pinned }),
-      ),
-      button("Correct", () => {
-        const value = window.prompt(
-          "Enter your correction. It does not change the saved Telegram claim. Clear the text to remove your correction.",
-          fact.correction || "",
-        );
-        if (value !== null)
-          void editFact(fact.id, { action: "correct", value: value.trim() });
-      }),
-      button("Remove", () => {
-        if (window.confirm("Remove this saved fact and its quotes?"))
-          void editFact(fact.id, { action: "remove" });
-      }),
+    const edit = button("Edit", () =>
+      startFactEdit(item, fact, factText, actions, edit),
     );
-    details.append(actions);
-    item.append(details);
+    edit.dataset.factAction = "edit";
+    const remove = button("Delete", () => {
+      if (window.confirm("Delete this saved fact and its source quotes?"))
+        void editFact(fact.id, { action: "remove" });
+    });
+    remove.dataset.factAction = "remove";
+    const pin = button(fact.pinned ? "Unpin" : "Pin", () => {
+      void editFact(fact.id, { action: "pin", value: !fact.pinned });
+    });
+    pin.dataset.factAction = "pin";
+    actions.append(edit, remove, pin);
+    item.append(actions, details);
     return item;
+  }
+
+  function startFactEdit(item, fact, factText, actions, editButton) {
+    if (item.querySelector(".brief-fact-editor")) return;
+    factText.hidden = actions.hidden = true;
+    const form = document.createElement("form");
+    form.className = "brief-fact-editor";
+    const label = textNode("label", "Fact text");
+    const input = document.createElement("textarea");
+    input.rows = 3;
+    input.maxLength = 360;
+    input.required = true;
+    input.value = fact.text;
+    label.append(input);
+    const controls = document.createElement("div");
+    controls.className = "brief-fact-editor-actions";
+    const save = textNode("button", "Save");
+    save.type = "submit";
+    save.className = "brief-button brief-primary";
+    const cancel = button("Cancel", () => {
+      form.remove();
+      factText.hidden = actions.hidden = false;
+      editButton.focus();
+    });
+    controls.append(save, cancel);
+    form.append(label, controls);
+    factText.after(form);
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const value = input.value.trim();
+      if (!value) {
+        factStatus.textContent = "Enter fact text.";
+        input.focus();
+        return;
+      }
+      if (value === fact.text) {
+        cancel.click();
+        return;
+      }
+      input.disabled = save.disabled = cancel.disabled = true;
+      if (!(await editFact(fact.id, { action: "edit", value }))) {
+        input.disabled = save.disabled = cancel.disabled = false;
+        input.focus();
+      }
+    });
+    input.focus();
+    input.select();
   }
 
   function renderFacts(facts) {
@@ -715,19 +696,36 @@
   }
 
   async function editFact(id, change) {
+    const focusedCard = document.activeElement?.closest(".brief-fact");
+    const restoreFocus = focusedCard?.dataset.factId === String(id);
+    const focusAction =
+      document.activeElement?.dataset.factAction || change.action;
     try {
       await api(`/fact/${id}`, change);
       if (change.action === "remove") {
         deletionChannel.postMessage(id);
         factStatus.textContent = "Fact removed.";
         await applyDeletion(id);
-        return;
+        return true;
       }
-      factStatus.textContent = "Fact saved.";
+      factStatus.textContent =
+        change.action === "edit" ? "Fact updated." : "Fact saved.";
       await refreshMemory();
       if (archive.open) await loadArchive(true);
+      if (restoreFocus) {
+        (
+          factArea.querySelector(
+            `.brief-fact[data-fact-id="${id}"] [data-fact-action="${focusAction}"]`,
+          ) ||
+          archiveItems.querySelector(
+            `.brief-fact[data-fact-id="${id}"] [data-fact-action="${focusAction}"]`,
+          )
+        )?.focus({ preventScroll: true });
+      }
+      return true;
     } catch (error) {
       factStatus.textContent = error.message;
+      return false;
     }
   }
 

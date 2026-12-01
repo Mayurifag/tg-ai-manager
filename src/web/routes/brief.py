@@ -257,17 +257,16 @@ async def save_profile(chat_id):
 async def suggest_replies(chat_id):
     app, adapter, scope, check = brief_scope(chat_id)
     data = require_body(await request.get_json())
-    reject_unknown(data, {"msg_id", "intent"})
+    reject_unknown(data, {"intent"})
     intent = data.get("intent", "")
     if intent != "" and not valid_text(intent, 500):
         raise BadRequest("Enter a reply intent of up to 500 characters.")
-    target_id = optional_int(data, "msg_id")
     await check_brief_cooldown(app, scope, check)
     try:
         async with record_telegram_flood_wait(app, scope, check):
             history = await open_history(app, adapter, scope, check)
             async with asyncio.timeout(20):
-                context = await draft_context(history, target_id)
+                context = await draft_context(history, None)
     except TimeoutError:
         check()
         raise BriefUnavailable("Telegram did not respond. Try again.") from None
@@ -449,12 +448,12 @@ async def edit_fact(chat_id, fact_id):
     if action == "pin":
         reject_unknown(body, {"action", "value"})
         value = bool_value(body, "value")
-    elif action == "correct":
+    elif action == "edit":
         reject_unknown(body, {"action", "value"})
         value = body.get("value")
-        if value != "" and not valid_text(value, 360):
-            raise BadRequest("Enter a correction of up to 360 characters.")
-        value = value.strip() or None
+        if not valid_text(value, 360):
+            raise BadRequest("Enter fact text of up to 360 characters.")
+        value = value.strip()
     elif action == "remove":
         reject_unknown(body, {"action"})
         value = None

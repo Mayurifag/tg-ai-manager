@@ -4,14 +4,15 @@ import re
 import unittest
 from datetime import UTC, datetime
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 from quart import request
 from telethon import types
 
 from src.adapters.telegram.event_handlers import EventHandlers
+from src.adapters.telegram.media import MediaManager
 from src.application.interactors import ChatInteractor
-from src.domain.models import Chat, ChatType, Message, SystemEvent
+from src.domain.models import Chat, ChatType, MediaContent, Message, SystemEvent
 from src.web import create_app
 
 
@@ -115,6 +116,38 @@ class TranscriptStream(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.history_reads, 1)
                 await stream.disconnect()
 
+    async def test_video_renders_telegram_thumbnail_as_its_poster(self):
+        video = self.message(2, "")
+        video.has_media = True
+        video.is_video = True
+        video.media_width = 1280
+        video.media_height = 720
+        self.messages = [video]
+        async with self.app.test_app():
+            client = self.app.test_client()
+            page = await client.get("/chat/42")
+            interactor = SimpleNamespace(
+                get_media=AsyncMock(
+                    return_value=MediaContent(
+                        data=b"\xff\xd8poster\xff\xd9",
+                        mime_type="image/jpeg",
+                    )
+                )
+            )
+            with patch(
+                "src.web.routes.media.get_chat_interactor",
+                return_value=interactor,
+            ):
+                poster = await client.get("/media/42/2/poster")
+        html = await page.get_data(as_text=True)
+        self.assertEqual(page.status_code, 200, html)
+        self.assertIn('poster="/media/42/2/poster"', html)
+        self.assertIn('src="/media/stream/42/2"', html)
+        self.assertEqual(poster.status_code, 200)
+        self.assertEqual(poster.mimetype, "image/jpeg")
+        self.assertEqual(await poster.get_data(), b"\xff\xd8poster\xff\xd9")
+        interactor.get_media.assert_awaited_once_with(42, 2, size_type="poster")
+
     async def test_edit_revision_in_transcript_and_live_edit(self):
         current = self.messages[0]
         current.edit_date = datetime(2026, 11, 23, 12, 2, tzinfo=UTC)
@@ -156,3 +189,38 @@ class TranscriptStream(unittest.IsolatedAsyncioTestCase):
                 f'data-edit-date="{older.edit_date.isoformat()}"',
                 event["rendered_html"],
             )
+
+
+class VideoPoster(unittest.IsolatedAsyncioTestCase):
+    async def test_document_poster_downloads_a_static_thumbnail(self):
+        class Client:
+            def __init__(self):
+                self.thumbs = []
+
+            async def download_media(self, media, *, file, thumb=None):
+                self.thumbs.append(thumb)
+                if getattr(thumb, "type", thumb) != "x":
+                    return None
+                file.write(b"\xff\xd8poster\xff\xd9")
+                return file
+
+        client = Client()
+        media = MediaManager(client)
+        self.addAsyncCleanup(media.close)
+        message = SimpleNamespace(
+            id=7,
+            media=types.MessageMediaDocument(
+                document=SimpleNamespace(
+                    attributes=[],
+                    mime_type="video/mp4",
+                    thumbs=[types.PhotoSize("x", 640, 360, 12)],
+                )
+            ),
+        )
+        media.remember_messages(42, [message])
+
+        poster = await media.download_media(42, 7, "poster")
+
+        self.assertEqual(poster.data, b"\xff\xd8poster\xff\xd9")
+        self.assertEqual(poster.mime_type, "image/jpeg")
+        self.assertEqual(client.thumbs, [message.media.document.thumbs[0]])
