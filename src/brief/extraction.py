@@ -1,7 +1,11 @@
+import asyncio
 from collections import Counter
 from dataclasses import dataclass
 from datetime import date
 import re
+
+import httpx2
+from google.genai.errors import APIError
 
 from src.ai.prompts import prompt
 from src.brief.drafts import valid_text
@@ -23,6 +27,7 @@ OWNERS = ("me", "peer", "both")
 UPDATE_KINDS = {"asserted", "plan", "event", "resolved"}
 MAX_FACTS = 24
 MAX_QUOTE = 180
+SERVER_RETRY_DELAYS = (1.0, 2.0)
 
 
 class _SourceQuoteMismatch(ValueError):
@@ -113,6 +118,25 @@ def _record(item, schema: dict) -> bool:
     return isinstance(item, dict) and set(item) == set(schema["required"])
 
 
+def _source_quote(value, source_text: str, anchor) -> str:
+    if not isinstance(value, str) or not valid_text(value, len(value)):
+        raise ValueError("Invalid source quote")
+    if value not in source_text:
+        raise _SourceQuoteMismatch("Source quote does not match")
+    if len(value) <= MAX_QUOTE:
+        return value
+    value = value.strip()
+    if len(value) <= MAX_QUOTE:
+        return value
+    start = 0
+    if isinstance(anchor, str) and 0 < len(anchor) <= MAX_QUOTE:
+        anchor_start = value.find(anchor)
+        if anchor_start >= 0:
+            padding = (MAX_QUOTE - len(anchor)) // 2
+            start = min(max(anchor_start - padding, 0), len(value) - MAX_QUOTE)
+    return value[start : start + MAX_QUOTE].strip()
+
+
 async def extract(
     gemini, messages: list[dict], context: list[dict], prior: list[dict]
 ) -> list[Fact]:
@@ -126,22 +150,35 @@ async def extract(
     supplied = {m["id"]: m for m in context} | fresh
 
     async def generate(instruction: str):
-        return await gemini.generate_json(
-            payload,
-            instruction,
-            EXTRACT_SCHEMA,
-            max_tokens=8192,
-            json_schema=True,
-        )
+        async def request():
+            return await gemini.generate_json(
+                payload,
+                instruction,
+                EXTRACT_SCHEMA,
+                max_tokens=8192,
+                json_schema=True,
+            )
+
+        for delay in SERVER_RETRY_DELAYS:
+            try:
+                return await request()
+            except APIError as error:
+                if not 500 <= error.code < 600:
+                    raise
+                await asyncio.sleep(delay)
+            except httpx2.TimeoutException:
+                await asyncio.sleep(delay)
+        return await request()
 
     instruction = prompt("extraction")
     try:
         return _facts_from_result(
             await generate(instruction), fresh, prior_by_id, supplied
         )
-    except _SourceQuoteMismatch:
+    except ValueError as error:
+        retry = prompt("extraction_retry").format(reason=str(error))
         return _facts_from_result(
-            await generate(instruction + prompt("extraction_quote_retry")),
+            await generate(instruction + retry),
             fresh,
             prior_by_id,
             supplied,
@@ -199,8 +236,18 @@ def _facts_from_result(
             if type(msg_id) is not int or msg_id in evidence or msg_id not in supplied:
                 raise ValueError("Unknown or repeated source")
             message = supplied[msg_id]
-            if not valid_text(quote, MAX_QUOTE) or quote not in message["text"]:
-                raise _SourceQuoteMismatch("Source quote does not match")
+            anchor = item["profile_value"]
+            if (
+                not isinstance(quote, str)
+                or not isinstance(anchor, str)
+                or anchor not in quote
+            ):
+                anchor = (
+                    item["text"]
+                    if isinstance(quote, str) and item["text"] in quote
+                    else None
+                )
+            quote = _source_quote(quote, message["text"], anchor)
             evidence[msg_id] = Evidence(msg_id, message["date"], quote)
         source_last = max(evidence)
         primary = fresh.get(source_last)

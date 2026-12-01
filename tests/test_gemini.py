@@ -6,13 +6,14 @@ from unittest.mock import patch
 
 import httpx2
 from google import genai
+from google.genai.errors import ServerError
 
 from src.ai import prompts
 from src.ai.gemini import GeminiClassifier
 from src.brief.extraction import KINDS, OWNERS, SECTIONS, SUBJECTS, extract
 
 
-def extracted_fact(message, quote):
+def extracted_fact(message, quote, **fields):
     return {
         "section": "person",
         "subject": "peer",
@@ -26,6 +27,7 @@ def extracted_fact(message, quote):
         "replaces": [],
         "replaces_in_chunk": [],
         "profile_value": None,
+        **fields,
     }
 
 
@@ -89,8 +91,118 @@ class GeminiSDKCompatibility(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(facts[0].sources[0].quote, message["text"])
         self.assertEqual(
             gemini.instructions,
-            ["extraction", "extractionextraction_quote_retry"],
+            ["extraction", "extractionextraction_retry"],
         )
+
+    async def test_extraction_retries_invalid_fact_fields(self):
+        message = {
+            "id": 1,
+            "text": "I live in Lyon.",
+            "date": "2026-01-01",
+            "speaker": "peer",
+            "forwarded": False,
+        }
+
+        class Gemini:
+            def __init__(self):
+                self.calls = 0
+
+            async def generate_json(self, *args, **kwargs):
+                self.calls += 1
+                fields = {"slot": "Invalid Slot"} if self.calls == 1 else {}
+                return [extracted_fact(message, message["text"], **fields)]
+
+        gemini = Gemini()
+        with patch("src.brief.extraction.prompt", side_effect=lambda name: name):
+            facts = await extract(gemini, [message], [], [])
+
+        self.assertEqual(gemini.calls, 2)
+        self.assertEqual(facts[0].slot, "city")
+
+    async def test_extraction_retries_a_transient_server_error(self):
+        message = {
+            "id": 1,
+            "text": "I live in Lyon.",
+            "date": "2026-01-01",
+            "speaker": "peer",
+            "forwarded": False,
+        }
+
+        class Gemini:
+            def __init__(self):
+                self.calls = 0
+
+            async def generate_json(self, *args, **kwargs):
+                self.calls += 1
+                if self.calls < 3:
+                    raise ServerError(500, {})
+                return [extracted_fact(message, message["text"])]
+
+        gemini = Gemini()
+        with (
+            patch("src.brief.extraction.prompt", side_effect=lambda name: name),
+            patch("src.brief.extraction.SERVER_RETRY_DELAYS", (0, 0)),
+        ):
+            facts = await extract(gemini, [message], [], [])
+
+        self.assertEqual(gemini.calls, 3)
+        self.assertEqual(facts[0].text, "Lives in Lyon")
+
+    async def test_extraction_retries_a_transport_timeout(self):
+        message = {
+            "id": 1,
+            "text": "I live in Lyon.",
+            "date": "2026-01-01",
+            "speaker": "peer",
+            "forwarded": False,
+        }
+
+        class Gemini:
+            def __init__(self):
+                self.calls = 0
+
+            async def generate_json(self, *args, **kwargs):
+                self.calls += 1
+                if self.calls == 1:
+                    raise httpx2.ReadTimeout("temporary timeout")
+                return [extracted_fact(message, message["text"])]
+
+        gemini = Gemini()
+        with (
+            patch("src.brief.extraction.prompt", side_effect=lambda name: name),
+            patch("src.brief.extraction.SERVER_RETRY_DELAYS", (0,)),
+        ):
+            facts = await extract(gemini, [message], [], [])
+
+        self.assertEqual(gemini.calls, 2)
+        self.assertEqual(facts[0].text, "Lives in Lyon")
+
+    async def test_extraction_bounds_a_long_verbatim_source_quote(self):
+        message = {
+            "id": 1,
+            "text": "Supporting context. " * 12 + "I live in Lyon.",
+            "date": "2026-01-01",
+            "speaker": "peer",
+            "forwarded": False,
+        }
+
+        class Gemini:
+            def __init__(self):
+                self.calls = 0
+
+            async def generate_json(self, *args, **kwargs):
+                self.calls += 1
+                return [extracted_fact(message, message["text"], profile_value="Lyon")]
+
+        gemini = Gemini()
+        with patch("src.brief.extraction.prompt", side_effect=lambda name: name):
+            facts = await extract(gemini, [message], [], [])
+
+        quote = facts[0].sources[0].quote
+        self.assertEqual(gemini.calls, 1)
+        self.assertLessEqual(len(quote), 180)
+        self.assertIn(quote, message["text"])
+        self.assertIn("Lyon", quote)
 
     async def test_extraction_rejects_repeated_non_verbatim_source_quotes(self):
         message = {
