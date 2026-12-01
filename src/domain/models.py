@@ -95,6 +95,7 @@ class Message:
     media_height: Optional[int] = None
     is_sticker: bool = False
     sticker_emoji: Optional[str] = None
+    has_sticker_pack: bool = False
     is_document: bool = False
     file_name: Optional[str] = None
     file_size: Optional[int] = None

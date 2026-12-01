@@ -69,6 +69,62 @@ class StickerTransport(unittest.IsolatedAsyncioTestCase):
 
 
 class StickerThumbnails(unittest.IsolatedAsyncioTestCase):
+    async def test_message_sticker_pack_preview_registers_pack_artwork(self):
+        fake = FakeTelegram(count=2)
+        pack = fake.installed[0]
+        document = fake.docs[fake.grouped[pack][0]]
+        app = fixture_app(fake)
+        app.tg_adapter.get_stream_document = AsyncMock(return_value=document)
+        client = app.test_client()
+        headers = {"X-Account-Token": app.tg_adapter.account_token}
+
+        async with app.test_app():
+            response = await client.get("/api/stickers/message/42/7", headers=headers)
+            payload = await response.get_json()
+            artwork = await client.get(
+                f"/api/stickers/art/{pack}/{payload['items'][0]['id']}/display",
+                headers=headers,
+            )
+
+        self.assertEqual(response.status_code, 200, payload)
+        self.assertEqual(payload["pack"]["id"], str(pack))
+        self.assertEqual(payload["pack"]["slug"], fake.packs[pack].short_name)
+        self.assertEqual(len(payload["items"]), len(fake.grouped[pack]))
+        self.assertEqual(artwork.status_code, 200)
+
+    async def test_pack_slug_opens_unlisted_pack_for_management(self):
+        fake = FakeTelegram(count=1)
+        (pack,) = fake.packs
+        fake.packs[pack].creator = False
+        app = fixture_app(fake)
+        client = app.test_client()
+        headers = {"X-Account-Token": app.tg_adapter.account_token}
+
+        async with app.test_app():
+            listed = await client.get("/api/stickers/packs", headers=headers)
+            response = await client.get(
+                f"/api/stickers/pack/{fake.packs[pack].short_name}",
+                headers=headers,
+            )
+            payload = await response.get_json()
+            operation = await client.post(
+                "/api/stickers/operations",
+                json={"kind": "install", "source": str(pack)},
+                headers={
+                    **headers,
+                    "X-Requested-With": "XMLHttpRequest",
+                },
+            )
+            operation_id = (await operation.get_json())["id"]
+            await app.tg_adapter.stickers.operation(operation_id).task
+
+        self.assertEqual(await listed.get_json(), [])
+        self.assertEqual(response.status_code, 200, payload)
+        self.assertEqual(payload["pack"]["id"], str(pack))
+        self.assertFalse(payload["pack"]["installed"])
+        self.assertFalse(payload["pack"]["owned"])
+        self.assertIn(pack, fake.installed)
+
     async def test_warm_pack_checks_hash_but_expired_reference_reads_full_pack(self):
         hashes = []
         validating, release = asyncio.Event(), asyncio.Event()

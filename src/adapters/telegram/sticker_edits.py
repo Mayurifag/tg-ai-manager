@@ -64,7 +64,6 @@ class StickerEdits:
 
     async def install(self, op, source):
         collection = await self.catalog.load(source)
-        require_owned(collection)
         await self.ensure_installed(op, collection.pack)
         op.message = "Pack installed."
 

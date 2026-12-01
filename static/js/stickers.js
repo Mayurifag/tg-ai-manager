@@ -31,6 +31,15 @@ const labels = { favorites: "Favorites", recent: "Recent" };
 const sizeFormat = new Intl.NumberFormat(undefined, {
   maximumFractionDigits: 2,
 });
+const query = new URLSearchParams(window.location.search);
+const requestedPack = query.get("pack");
+const requestedSlug = query.get("slug");
+const linkedPack =
+  requestedPack && /^[1-9]\d{0,18}$/.test(requestedPack) ? requestedPack : null;
+const linkedSlug =
+  requestedSlug && /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(requestedSlug)
+    ? requestedSlug
+    : null;
 const listView = () => view in labels;
 const pack = (id = source) => packs.find((item) => item.id === id);
 let packs = [],
@@ -38,6 +47,7 @@ let packs = [],
   view = "installed",
   source = null,
   results = null;
+let linkedSource = linkedPack;
 let checkedPacks = new Set();
 let itemLoad = null;
 let packsCollapsed = false;
@@ -50,7 +60,8 @@ function filterPacks() {
   const hideReorder = view !== "installed" || Boolean(query);
   const keep = new Set();
   for (const { item, name, row, cover, reorder } of packRows) {
-    const hidden = !item[view] || !name.includes(query);
+    const hidden =
+      (!item[view] && item.id !== linkedSource) || !name.includes(query);
     if (row.hidden !== hidden) row.hidden = hidden;
     if (reorder && reorder.hidden !== hideReorder) reorder.hidden = hideReorder;
     if (!hidden && libraryVisible) {
@@ -224,7 +235,7 @@ function packMenu(item) {
     actions.push(["Rename pack…", () => rename(item)]);
   if (item.installed)
     actions.push(["Uninstall pack…", () => uninstall([item])]);
-  else if (item.owned)
+  else
     actions.push([
       "Install pack",
       () => jobs.write({ kind: "install", source: item.id }),
@@ -316,6 +327,7 @@ $("views").addEventListener("click", (event) => {
   checkedPacks.clear();
   $("search").value = "";
   const retained = !listView() && source && pack()?.[view] ? source : null;
+  if (!retained && source === linkedSource) linkedSource = null;
   updatePackView();
   if (!retained || results || (!items && !itemLoad)) {
     void openSource(listView() ? view : retained);
@@ -637,9 +649,44 @@ function showScanResults(state) {
 }
 
 $("packs").textContent = "Loading packs…";
-void refreshPacks()
-  .then(renderPacks)
-  .catch((e) => {
+
+async function openLinkedPack() {
+  if (!linkedSource) return;
+  if (pack(linkedSource)) {
+    await openSource(linkedSource);
+    return;
+  }
+  if (!linkedSlug) return;
+  const data = await json(`pack/${encodeURIComponent(linkedSlug)}`);
+  if (
+    data?.pack?.id !== linkedSource ||
+    !Array.isArray(data.items) ||
+    data.items.some((item) => item.source !== linkedSource)
+  )
+    throw new Error("Telegram returned an invalid sticker pack.");
+  packs.push(data.pack);
+  source = linkedSource;
+  items = data.items;
+  results = null;
+  grid.resetSelection();
+  renderPacks();
+  renderGrid();
+}
+
+async function initialize() {
+  try {
+    await refreshPacks();
+    renderPacks();
+  } catch (e) {
     $("packs").textContent = "";
     error(e.message);
-  });
+    return;
+  }
+  try {
+    await openLinkedPack();
+  } catch (e) {
+    error(e.message);
+  }
+}
+
+void initialize();

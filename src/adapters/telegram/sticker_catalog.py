@@ -272,6 +272,19 @@ class StickerCatalog:
             is_pack=True,
         )
 
+    async def preview(self, ref):
+        collection = await self.load_pack(ref)
+        pack = collection.pack
+        if pack.masks or pack.emojis:
+            raise StickerError("This sticker set is not available in the workspace.")
+        source = str(pack.id)
+        self.remember(source, collection)
+        installed = bool(self._summaries and self._summaries[1].get(pack.id, False))
+        return {
+            "pack": self._summary(pack, installed),
+            "items": [sticker_tile(source, doc) for doc in collection.docs.values()],
+        }
+
     def remember(self, source, result, *, revision=None):
         if revision is None:
             revision = next(self._revisions)

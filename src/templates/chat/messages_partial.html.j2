@@ -26,11 +26,21 @@
 </div>
 {% endmacro %}
 
-{% macro render_sticker(msg) %}
+{% macro sticker_art(msg) %}
     {% if msg.is_video %}
-    <video class="message-sticker" width="240" controls autoplay playsinline muted loop preload="none" poster="{{ media_root }}/{{ chat_id }}/{{ msg.id }}/poster" aria-label="{{ msg.sticker_emoji or 'Animated sticker' }}" src="{{ media_root }}/stream/{{ chat_id }}/{{ msg.id }}"></video>
+    <video class="message-sticker" width="240" autoplay playsinline muted loop preload="none" poster="{{ media_root }}/{{ chat_id }}/{{ msg.id }}/poster" aria-label="{{ msg.sticker_emoji or 'Animated sticker' }}" src="{{ media_root }}/stream/{{ chat_id }}/{{ msg.id }}"></video>
     {% else %}
     <img class="message-sticker" src="{{ media_root }}/{{ chat_id }}/{{ msg.id }}" loading="lazy" alt="{{ msg.sticker_emoji or 'Sticker' }}">
+    {% endif %}
+{% endmacro %}
+
+{% macro render_sticker(msg) %}
+    {% if msg.has_sticker_pack %}
+    <button type="button" class="sticker-pack-trigger" data-msg-id="{{ msg.id }}" aria-haspopup="dialog" aria-controls="sticker-pack-dialog" aria-label="View {{ msg.sticker_emoji or 'sticker' }} pack">
+        {{ sticker_art(msg) }}
+    </button>
+    {% else %}
+    {{ sticker_art(msg) }}
     {% endif %}
 {% endmacro %}
 

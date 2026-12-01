@@ -11,9 +11,10 @@ from quart import (
     render_template,
     request,
 )
+from telethon import types as tl
 
 from src.adapters.telegram.media import MediaBusy, MediaTooLarge
-from src.adapters.telegram.sticker_catalog import LISTS
+from src.adapters.telegram.sticker_catalog import LISTS, sticker_attr
 from src.adapters.telegram.sticker_rpc import StickerError
 from src.container import _get_tg_adapter, account_path
 from src.domain.errors import AccountChanged
@@ -145,6 +146,26 @@ async def page():
 @stickers_bp.get("/api/stickers/packs")
 async def packs():
     return jsonify(await workspace().summaries())
+
+
+@stickers_bp.get(
+    "/api/stickers/message/<int(signed=True):chat_id>/<int(signed=True):message_id>"
+)
+async def message_pack(chat_id, message_id):
+    service = workspace()
+    document = await _get_tg_adapter().get_stream_document(chat_id, message_id)
+    attribute = sticker_attr(document) if document else None
+    reference = getattr(attribute, "stickerset", None)
+    if not isinstance(reference, (tl.InputStickerSetID, tl.InputStickerSetShortName)):
+        return jsonify(error="This sticker has no pack."), 404
+    return jsonify(await service.preview(reference))
+
+
+@stickers_bp.get("/api/stickers/pack/<slug>")
+async def pack_by_slug(slug):
+    if not SLUG.fullmatch(slug):
+        abort(404)
+    return jsonify(await workspace().preview(tl.InputStickerSetShortName(slug)))
 
 
 @stickers_bp.get("/api/stickers/items/<source>")

@@ -162,6 +162,7 @@ class TranscriptStream(unittest.IsolatedAsyncioTestCase):
         sticker.is_sticker = True
         sticker.is_video = True
         sticker.sticker_emoji = "🌟"
+        sticker.has_sticker_pack = True
         sticker.reactions = [Reaction("⭐", 1, False, 5217979398820499845)]
         self.messages = [sticker]
 
@@ -170,15 +171,56 @@ class TranscriptStream(unittest.IsolatedAsyncioTestCase):
 
         html = await page.get_data(as_text=True)
         self.assertEqual(page.status_code, 200, html)
-        self.assertRegex(
+        video = re.search(r'<video class="message-sticker"[^>]*>', html).group()
+        self.assertIn(" autoplay", video)
+        self.assertNotIn(" controls", video)
+        self.assertIn(
+            'class="sticker-pack-trigger" data-msg-id="2"',
             html,
-            r'<video class="message-sticker"[^>]*\bautoplay\b',
         )
         self.assertIn(
             'class="custom-emoji" '
             'src="/media/custom_emoji/5217979398820499845" alt="⭐"',
             html,
         )
+
+    async def test_parser_marks_stickers_that_belong_to_a_pack(self):
+        media = MediaManager(SimpleNamespace())
+        self.addAsyncCleanup(media.close)
+        document = SimpleNamespace(
+            mime_type="video/webm",
+            size=12,
+            attributes=[
+                types.DocumentAttributeSticker(
+                    "🌟",
+                    types.InputStickerSetID(7200000000000000001, 1),
+                )
+            ],
+        )
+        telegram_message = SimpleNamespace(
+            id=2,
+            message="",
+            entities=[],
+            date=datetime.now(UTC),
+            media=types.MessageMediaDocument(document=document),
+            action=None,
+            fwd_from=None,
+            from_id=None,
+            post=False,
+            sender=None,
+            reply_to=None,
+            reactions=None,
+            grouped_id=None,
+            out=False,
+            edit_date=None,
+        )
+
+        message = await MessageParser(None, media)._parse_message(
+            telegram_message, chat_id=42
+        )
+
+        self.assertTrue(message.is_sticker)
+        self.assertTrue(message.has_sticker_pack)
 
     def test_custom_emoji_entity_survives_message_sanitizing(self):
         text = MessageParser(None, None)._extract_text(

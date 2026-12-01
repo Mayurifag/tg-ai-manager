@@ -224,6 +224,7 @@ class MessageParser:
         is_animation = False
         is_sticker = False
         sticker_emoji = None
+        has_sticker_pack = False
 
         is_audio = False
         is_voice = False
@@ -296,6 +297,10 @@ class MessageParser:
                     elif isinstance(attr, DocumentAttributeSticker):
                         is_sticker = True
                         sticker_emoji = attr.alt
+                        has_sticker_pack = isinstance(
+                            getattr(attr, "stickerset", None),
+                            (types.InputStickerSetID, types.InputStickerSetShortName),
+                        )
                     elif isinstance(attr, DocumentAttributeAudio):
                         is_audio = True
                         is_voice = getattr(attr, "voice", False)
@@ -423,6 +428,7 @@ class MessageParser:
             media_height=media_height,
             is_sticker=is_sticker,
             sticker_emoji=sticker_emoji,
+            has_sticker_pack=has_sticker_pack,
             is_document=is_document,
             file_name=file_name,
             file_size=file_size,

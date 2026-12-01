@@ -118,6 +118,9 @@ class StickerWorkspace:
     async def items(self, source):
         return await self._read(self._catalog.items(source))
 
+    async def preview(self, ref):
+        return await self._read(self._catalog.preview(ref))
+
     async def artwork(self, source, doc_id, mode):
         return await self._read(self._media.artwork(source, doc_id, mode))
 
