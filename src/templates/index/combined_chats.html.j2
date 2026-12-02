@@ -1,5 +1,5 @@
 {% import "macros/chat_card.html.j2" as cards %}
-{% if unavailable and page_number == 1 %}
+{% if unavailable and first_page %}
 <p class="chat-list-status" role="status">Unavailable accounts:
     {% for prefix, label in unavailable %}<a href="{{ prefix }}/">{{ label }}</a>{% if not loop.last %}, {% endif %}{% endfor %}.
 </p>

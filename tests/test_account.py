@@ -489,6 +489,22 @@ class AccountScope(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Previous chats", next_html)
         self.assertNotIn("Next chats", next_html)
 
+        other.get_chats.return_value = [
+            Chat(id=42, name="New unread", unread_count=1, type=ChatType.GROUP)
+        ]
+        refreshed = await self.client.get(
+            "/accounts/all?page=2&fragment=1&through=1&refresh=1"
+        )
+        refreshed_html = await refreshed.get_data(as_text=True)
+        self.assertEqual(refreshed.status_code, 200)
+        self.assertEqual(
+            refreshed_html.count('class="chat-card-wrapper"'), CHAT_PAGE_SIZE + 2
+        )
+        self.assertLess(
+            refreshed_html.index("New unread"), refreshed_html.index("Chat 1")
+        )
+        self.assertIn('title="Chat 21"', refreshed_html)
+
     async def test_all_accounts_redirects_when_only_one_account_is_saved(self):
         self.app.saved_account_labels = {1: "@example"}
 

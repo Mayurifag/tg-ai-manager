@@ -46,7 +46,7 @@ class ChatQueryOps:
         self._parser = parser
         self._media = media
         self._is_current = is_current
-        self._unavailable_chats: OrderedDict[int, float] = OrderedDict()
+        self._unavailable_chats: OrderedDict[int, tuple[float, int]] = OrderedDict()
 
     async def get_chats(self) -> list[Chat]:
         raise_if_task_stopped()
@@ -62,6 +62,7 @@ class ChatQueryOps:
         results = []
         for d in dialogs:
             raise_if_task_stopped()
+            self._unavailable_chats.pop(d.id, None)
             chat_type = map_telethon_dialog_to_chat_type(d)
 
             raise_if_task_stopped()
@@ -189,25 +190,23 @@ class ChatQueryOps:
     ) -> List[Chat]:
         """Read server state in batches without loading avatars or histories."""
         check()
-        now = time.monotonic()
-        for chat_id, retry_at in list(self._unavailable_chats.items()):
-            check()
-            if retry_at <= now:
-                self._unavailable_chats.pop(chat_id, None)
 
         def defer(chat_id: int) -> None:
-            self._unavailable_chats[chat_id] = time.monotonic() + 300
+            previous = self._unavailable_chats.get(chat_id)
+            delay = min(previous[1] * 2, 3600) if previous else 300
+            self._unavailable_chats[chat_id] = time.monotonic() + delay, delay
             self._unavailable_chats.move_to_end(chat_id)
             while len(self._unavailable_chats) > MAX_UNAVAILABLE_CHATS:
                 self._unavailable_chats.popitem(last=False)
             logger.warning(
-                "reconcile_chat_unavailable", chat_id=chat_id, retry_after_seconds=300
+                "reconcile_chat_unavailable", chat_id=chat_id, retry_after_seconds=delay
             )
 
         peers = []
         for chat_id in sorted(set(chat_ids)):
             check()
-            if self._unavailable_chats.get(chat_id, 0) > time.monotonic():
+            backoff = self._unavailable_chats.get(chat_id)
+            if backoff and backoff[0] > time.monotonic():
                 continue
             try:
                 peer = await self.client.get_input_entity(chat_id)
@@ -242,6 +241,8 @@ class ChatQueryOps:
                     await lookup(batch[middle:])
                 return
             check()
+            for chat_id, _ in batch:
+                self._unavailable_chats.pop(chat_id, None)
             entities = {
                 utils.get_peer_id(entity): entity
                 for entity in [*response.chats, *response.users]

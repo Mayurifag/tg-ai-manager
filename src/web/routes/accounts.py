@@ -48,10 +48,11 @@ async def add():
 async def feed():
     app = current_app._get_current_object()
     try:
-        params = query_values({"page", "fragment", "refresh"})
+        params = query_values({"page", "fragment", "refresh", "through"})
         raw_page = params.get("page", "1")
         fragment = params.get("fragment", "0")
         refresh = params.get("refresh", "0")
+        through = params.get("through", "0")
         if (
             not raw_page.isascii()
             or not raw_page.isdecimal()
@@ -59,6 +60,8 @@ async def feed():
             or int(raw_page) < 1
             or fragment not in {"0", "1"}
             or refresh not in {"0", "1"}
+            or through not in {"0", "1"}
+            or (through == "1" and fragment != "1")
         ):
             raise BadRequest("Invalid page")
     except BadRequest as error:
@@ -130,13 +133,14 @@ async def feed():
         )
     )
     page = int(raw_page)
-    offset = (page - 1) * CHAT_PAGE_SIZE
-    end = offset + CHAT_PAGE_SIZE
+    end = page * CHAT_PAGE_SIZE
+    offset = 0 if through == "1" else end - CHAT_PAGE_SIZE
     return await render_template(
         "index/combined_chats.html.j2" if fragment == "1" else "index/combined.html.j2",
         rows=items[offset:end],
         unavailable=unavailable,
         page_number=page,
+        first_page=offset == 0,
         has_next=end < len(items),
         available=bool(items),
     )

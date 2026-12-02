@@ -1,7 +1,7 @@
 import asyncio
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from telethon import errors, types
 
@@ -207,12 +207,15 @@ class TelegramWrites(unittest.IsolatedAsyncioTestCase):
 
     async def test_inaccessible_peer_does_not_abort_the_rest_of_the_batch(self):
         class Client:
+            private_lookups = 0
+
             async def get_input_entity(self, peer):
                 return types.InputPeerUser(peer, 1)
 
             async def __call__(self, request):
                 peers = [entry.peer.user_id for entry in request.peers]
                 if 1 in peers:
+                    self.private_lookups += 1
                     raise errors.ChannelPrivateError(request)
                 return SimpleNamespace(
                     chats=[],
@@ -227,11 +230,15 @@ class TelegramWrites(unittest.IsolatedAsyncioTestCase):
                     ],
                 )
 
-        ops = ChatQueryOps(Client(), None, None)
-        self.assertEqual(
-            [chat.id for chat in await ops.get_all_unread_chats([1, 2])], [2]
-        )
-        self.assertIn(1, ops._unavailable_chats)
+        client = Client()
+        ops = ChatQueryOps(client, None, None)
+        with patch("src.adapters.telegram.chat_query_ops.time") as clock:
+            for now, expected_attempts in ((0, 2), (299, 2), (300, 4), (600, 4)):
+                clock.monotonic.return_value = now
+                self.assertEqual(
+                    [chat.id for chat in await ops.get_all_unread_chats([1, 2])], [2]
+                )
+                self.assertEqual(client.private_lookups, expected_attempts)
 
     async def test_partial_reactions_use_authoritative_selection(self):
         emoji = types.ReactionEmoji("👍")

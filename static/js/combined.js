@@ -5,7 +5,7 @@ if (combinedFeed && combinedStatus) {
   const REQUEST_TIMEOUT = 12_000;
   let loadingMore = false;
   let refreshing = false;
-  let loadedBeyondFirst = false;
+  let loadedPage = 1;
   let pageActive = true;
   let lastFragment;
 
@@ -83,7 +83,8 @@ if (combinedFeed && combinedStatus) {
 
       end.dataset.nextPage = incomingEnd.dataset.nextPage;
       end.hidden = incomingEnd.hidden;
-      loadedBeyondFirst = true;
+      loadedPage = nextPage;
+      lastFragment = undefined;
       combinedStatus.textContent = "";
       continueLoading = !end.hidden;
     } catch (error) {
@@ -100,17 +101,20 @@ if (combinedFeed && combinedStatus) {
     if (
       refreshing ||
       loadingMore ||
-      loadedBeyondFirst ||
+      !pageActive ||
       document.hidden ||
       combinedFeed.contains(document.activeElement)
     )
       return;
     refreshing = true;
     try {
-      const response = await fetch("/accounts/all?fragment=1", {
-        redirect: "error",
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT),
-      });
+      const response = await fetch(
+        `/accounts/all?fragment=1&page=${loadedPage}&through=1`,
+        {
+          redirect: "error",
+          signal: AbortSignal.timeout(REQUEST_TIMEOUT),
+        },
+      );
       if (redirectToRemainingAccount(response)) return;
       if (!response.ok) return;
       const html = await response.text();
@@ -118,9 +122,21 @@ if (combinedFeed && combinedStatus) {
         html !== lastFragment &&
         !combinedFeed.contains(document.activeElement)
       ) {
+        const cards = getChatList()?.children || [];
+        const anchor = Array.from(cards).find(
+          (card) => card.getBoundingClientRect().bottom > 0,
+        );
+        const top = anchor?.getBoundingClientRect().top;
         combinedFeed.innerHTML = html;
         lastFragment = html;
         window.parseAppleEmojis(combinedFeed);
+        if (anchor && window.scrollY > 0) {
+          const replacement = Array.from(getChatList().children).find(
+            (card) => cardKey(card) === cardKey(anchor),
+          );
+          if (replacement)
+            window.scrollBy(0, replacement.getBoundingClientRect().top - top);
+        }
         combinedStatus.textContent = "";
       }
     } catch {
