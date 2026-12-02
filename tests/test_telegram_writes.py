@@ -14,6 +14,62 @@ from src.infrastructure.telegram_queue import TelegramWriteQueue
 
 
 class TelegramWrites(unittest.IsolatedAsyncioTestCase):
+    async def test_messages_use_topic_reply_and_channel_comment_targets(self):
+        peer = types.InputPeerChannel(42, 1)
+        client = SimpleNamespace(
+            get_input_entity=AsyncMock(return_value=peer),
+            send_message=AsyncMock(),
+        )
+        events = []
+
+        async def receive(event):
+            events.append(event)
+
+        queue = TelegramWriteQueue()
+        ops = WriteOps(client, None, queue, receive)
+        await queue.start()
+        try:
+            await ops.send_message(42, "Topic message", topic_id=7)
+            await ops.send_message(42, "Topic reply", topic_id=7, reply_to=9)
+            await ops.send_message(42, "Channel comment", reply_to=11, comment=True)
+            await queue._queue.join()
+        finally:
+            await queue.stop()
+            await ops.close()
+
+        self.assertEqual(
+            client.send_message.await_args_list,
+            [
+                unittest.mock.call(peer, "Topic message", reply_to=7, parse_mode=None),
+                unittest.mock.call(peer, "Topic reply", reply_to=9, parse_mode=None),
+                unittest.mock.call(
+                    peer, "Channel comment", comment_to=11, parse_mode=None
+                ),
+            ],
+        )
+        self.assertEqual([event.type for event in events], ["message_sent"] * 3)
+        self.assertEqual([event.topic_id for event in events], [7, 7, None])
+
+    async def test_message_failure_is_reported_to_the_transcript(self):
+        client = SimpleNamespace(
+            get_input_entity=AsyncMock(return_value=types.InputPeerChat(42)),
+            send_message=AsyncMock(side_effect=errors.ChatWriteForbiddenError(None)),
+        )
+        receive = AsyncMock()
+        queue = TelegramWriteQueue()
+        ops = WriteOps(client, None, queue, receive)
+        await queue.start()
+        try:
+            await ops.send_message(42, "Rejected")
+            await queue._queue.join()
+        finally:
+            await queue.stop()
+            await ops.close()
+
+        event = receive.await_args.args[0]
+        self.assertEqual(event.type, "message_failed")
+        self.assertEqual(event.text, "Telegram could not send the message.")
+
     async def test_definite_reaction_rejection_does_not_block_other_messages(self):
         client = SimpleNamespace(
             get_input_entity=AsyncMock(return_value=types.InputPeerUser(42, 1)),

@@ -130,7 +130,7 @@ class PrivateBrief(unittest.IsolatedAsyncioTestCase):
             display_name="Fixture",
             profile_avatar_id=None,
         )
-        app.chat_interactor = ChatInteractor(app.tg_adapter, None, None)
+        app.chat_interactor = ChatInteractor(app.tg_adapter, None)
 
     @staticmethod
     async def get_chat(id):

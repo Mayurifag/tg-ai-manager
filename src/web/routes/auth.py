@@ -39,10 +39,10 @@ from src.infrastructure.tasks import (
 )
 from src.users.models import User
 from src.web.account_runtime import start_account_jobs
-from src.web.requests import (
+from src.requests import (
     BadRequest,
-    PasswordRequest,
     optional_empty_json_body,
+    parse_password,
     query_values,
     require_account_token,
 )
@@ -259,7 +259,7 @@ async def get_password_hint():
 async def login_2fa():
     try:
         data = await request.get_json()
-        body = PasswordRequest.from_json(data)
+        password = parse_password(data)
     except BadRequest as e:
         return jsonify({"error": str(e)}), 400
 
@@ -274,7 +274,7 @@ async def login_2fa():
                     async def sign_in() -> None:
                         _ensure_login_active(adapter)
                         await adapter.sign_in_with_password(
-                            body.password, is_current=lambda: _login_is_active(adapter)
+                            password, is_current=lambda: _login_is_active(adapter)
                         )
 
                     await run_with_task_deadline(sign_in, None, name="password_sign_in")

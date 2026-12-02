@@ -8,7 +8,8 @@ from dataclasses import dataclass, replace
 from typing import Any, Dict, List, Optional
 from weakref import WeakValueDictionary
 
-from src.application.message_views import group_messages_into_albums
+from src.adapters.telegram.client import TelethonAdapter
+from src.adapters.valkey_repo import ValkeyActionRepository
 from src.domain.errors import AccountChanged, TelegramUnavailable
 from src.domain.models import (
     ActionLog,
@@ -16,11 +17,9 @@ from src.domain.models import (
     ChatType,
     ForumTopicCursor,
     ForumTopicPage,
-    MediaContent,
     Message,
     SystemEvent,
 )
-from src.domain.ports import ActionRepository, ChatRepository, EventRepository
 from src.infrastructure.action_logging import record_action
 from src.infrastructure.logging import get_logger
 from src.infrastructure.tasks import raise_if_task_stopped
@@ -49,6 +48,30 @@ MAX_ALBUM_BOUNDARY_EXTENSION = 40
 logger = get_logger(__name__)
 
 
+def group_messages_into_albums(messages: list[Message]) -> list[Message]:
+    grouped_messages: list[Message] = []
+    albums: dict[int, list[Message]] = {}
+    for message in messages:
+        if message.grouped_id:
+            if message.grouped_id in albums:
+                albums[message.grouped_id].append(message)
+                continue
+            albums[message.grouped_id] = [message]
+        grouped_messages.append(message)
+    return [
+        replace(
+            message,
+            text=next(
+                (part.text for part in albums[message.grouped_id] if part.text), ""
+            ),
+            album_parts=sorted(albums[message.grouped_id], key=lambda part: part.id),
+        )
+        if message.grouped_id
+        else message
+        for message in grouped_messages
+    ]
+
+
 @dataclass
 class ChatPage:
     chats: List[Chat]
@@ -63,13 +86,11 @@ class ChatSnapshotExpired(Exception):
 class ChatInteractor:
     def __init__(
         self,
-        repository: ChatRepository,
-        action_repo: ActionRepository,
-        event_repo: EventRepository,
+        repository: TelethonAdapter,
+        action_repo: ValkeyActionRepository,
     ):
         self.repository = repository
         self.action_repo = action_repo
-        self.event_repo = event_repo
         self._chat_snapshots: OrderedDict[str, tuple[float, List[Chat], int]] = (
             OrderedDict()
         )
@@ -107,7 +128,7 @@ class ChatInteractor:
     async def shutdown(self):
         await self.repository.disconnect()
 
-    def replace_repository(self, repository: ChatRepository) -> None:
+    def replace_repository(self, repository: TelethonAdapter) -> None:
         self.repository = repository
         self._chat_snapshots.clear()
         self._dirty_chat_ids.clear()
@@ -524,7 +545,7 @@ class ChatInteractor:
     async def get_forum_topics(self, chat_id: int) -> List[Chat]:
         return (await self.get_forum_topics_page(chat_id)).topics
 
-    def _ensure_repository_current(self, repository: ChatRepository) -> None:
+    def _ensure_repository_current(self, repository: TelethonAdapter) -> None:
         raise_if_task_stopped()
         if self.repository is not repository or getattr(repository, "_retired", False):
             raise AccountChanged()
@@ -585,7 +606,7 @@ class ChatInteractor:
 
     async def _complete_album_boundary(
         self,
-        repository: ChatRepository,
+        repository: TelethonAdapter,
         chat_id: int,
         topic_id: Optional[int],
         messages: List[Message],
@@ -702,28 +723,3 @@ class ChatInteractor:
                     self._messages.popitem(last=False)
                 self._ensure_repository_current(repository)
                 return messages
-
-    async def mark_chat_as_read(
-        self,
-        chat_id: int,
-        topic_id: Optional[int] = None,
-        max_id: Optional[int] = None,
-    ) -> None:
-        await self.repository.mark_as_read(chat_id, topic_id, max_id=max_id)
-
-    async def toggle_reaction(self, chat_id: int, msg_id: int, emoji: str) -> bool:
-        return await self.repository.send_reaction(chat_id, msg_id, emoji)
-
-    async def get_action_logs(self, limit: int = 50) -> List[ActionLog]:
-        return await self.action_repo.get_logs(limit)
-
-    async def get_media(
-        self, chat_id: int, message_id: int, size_type: str = "preview"
-    ) -> Optional[MediaContent]:
-        return await self.repository.download_media(chat_id, message_id, size_type)
-
-    async def get_chat_avatar(self, chat_id: int) -> Optional[bytes]:
-        return await self.repository.get_chat_avatar(chat_id)
-
-    async def get_recent_events(self, limit: int = 10) -> List[SystemEvent]:
-        return await self.event_repo.get_recent_events(limit)

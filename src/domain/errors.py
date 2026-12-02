@@ -16,3 +16,13 @@ class LogUnavailable(RuntimeError):
 
 class ReactionBlocked(RuntimeError):
     """A reaction was not queued because an earlier write is unresolved."""
+
+
+class InheritedRuleError(ValueError):
+    pass
+
+
+class InvalidRuleConfiguration(ValueError):
+    def __init__(self, rule_id: int | None = None):
+        super().__init__("Stored rule configuration is invalid")
+        self.rule_id = rule_id

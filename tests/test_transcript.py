@@ -18,6 +18,7 @@ from src.domain.models import (
     ChatType,
     MediaContent,
     Message,
+    MessageContext,
     Reaction,
     SystemEvent,
 )
@@ -27,6 +28,7 @@ from src.web import create_app
 class TranscriptStream(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.messages = [self.message(1, "Originally rendered")]
+        self.chat_type = ChatType.GROUP
         self.history_reads = 0
         self.app = app = create_app()
         app.before_serving_funcs.clear()
@@ -39,8 +41,10 @@ class TranscriptStream(unittest.IsolatedAsyncioTestCase):
             is_connected=lambda: True,
             get_chat=self.get_chat,
             get_messages=self.get_messages,
+            get_message_context=AsyncMock(),
+            send_message=AsyncMock(),
         )
-        app.chat_interactor = ChatInteractor(app.tg_adapter, None, None)
+        app.chat_interactor = ChatInteractor(app.tg_adapter, None)
         app.rule_service = SimpleNamespace(get_effective_rules=self.empty)
         app.user_repo = SimpleNamespace(get_user=self.empty)
 
@@ -52,9 +56,8 @@ class TranscriptStream(unittest.IsolatedAsyncioTestCase):
     async def empty(*args):
         return {}
 
-    @staticmethod
-    async def get_chat(chat_id):
-        return Chat(chat_id, "Fixture", 0, ChatType.GROUP)
+    async def get_chat(self, chat_id):
+        return Chat(chat_id, "Fixture", 0, self.chat_type)
 
     async def get_messages(self, chat_id, *, topic_id, offset_id):
         self.history_reads += 1
@@ -88,6 +91,69 @@ class TranscriptStream(unittest.IsolatedAsyncioTestCase):
             f"/api/events/stream?chat_id=42{topic}&snapshot={snapshot}&account=fixture",
             headers={"Accept": "text/event-stream"},
         )
+
+    @staticmethod
+    def mutation_headers():
+        return {
+            "X-Requested-With": "XMLHttpRequest",
+            "X-Account-Token": "fixture",
+        }
+
+    async def test_topic_reply_queues_the_selected_message(self):
+        self.chat_type = ChatType.FORUM
+        self.app.tg_adapter.get_message_context.return_value = MessageContext(
+            self.messages[0], 7, True
+        )
+        async with self.app.test_app():
+            response = await self.app.test_client().post(
+                "/api/chat/42/messages",
+                headers=self.mutation_headers(),
+                json={"text": "A reply", "topic_id": 7, "reply_to": 1},
+            )
+
+        self.assertEqual(response.status_code, 202)
+        self.app.tg_adapter.send_message.assert_awaited_once_with(
+            42, "A reply", 7, 1, comment=False
+        )
+
+    async def test_channel_comment_uses_a_linked_discussion_target(self):
+        self.chat_type = ChatType.CHANNEL
+        self.messages[0].can_comment = True
+        self.app.tg_adapter.get_message_context.return_value = MessageContext(
+            self.messages[0], None, True
+        )
+        async with self.app.test_app():
+            client = self.app.test_client()
+            page = await client.get("/chat/42")
+            response = await client.post(
+                "/api/chat/42/messages",
+                headers=self.mutation_headers(),
+                json={"text": "A comment", "reply_to": 1},
+            )
+
+        html = await page.get_data(as_text=True)
+        self.assertEqual(response.status_code, 202)
+        self.assertIn('data-channel="true"', html)
+        self.assertIn('data-comment-id="1"', html)
+        self.assertIn("Select a post to comment on", html)
+        self.app.tg_adapter.send_message.assert_awaited_once_with(
+            42, "A comment", None, 1, comment=True
+        )
+
+    async def test_topic_reply_rejects_a_target_from_another_topic(self):
+        self.chat_type = ChatType.FORUM
+        self.app.tg_adapter.get_message_context.return_value = MessageContext(
+            self.messages[0], 8, True
+        )
+        async with self.app.test_app():
+            response = await self.app.test_client().post(
+                "/api/chat/42/messages",
+                headers=self.mutation_headers(),
+                json={"text": "Wrong topic", "topic_id": 7, "reply_to": 1},
+            )
+
+        self.assertEqual(response.status_code, 409)
+        self.app.tg_adapter.send_message.assert_not_awaited()
 
     async def test_topic_catches_up_once_then_delivers_live_events(self):
         @self.app.context_processor
@@ -134,8 +200,8 @@ class TranscriptStream(unittest.IsolatedAsyncioTestCase):
         async with self.app.test_app():
             client = self.app.test_client()
             page = await client.get("/chat/42")
-            interactor = SimpleNamespace(
-                get_media=AsyncMock(
+            adapter = SimpleNamespace(
+                download_media=AsyncMock(
                     return_value=MediaContent(
                         data=b"\xff\xd8poster\xff\xd9",
                         mime_type="image/jpeg",
@@ -143,8 +209,8 @@ class TranscriptStream(unittest.IsolatedAsyncioTestCase):
                 )
             )
             with patch(
-                "src.web.routes.media.get_chat_interactor",
-                return_value=interactor,
+                "src.web.routes.media._get_tg_adapter",
+                return_value=adapter,
             ):
                 poster = await client.get("/media/42/2/poster")
         html = await page.get_data(as_text=True)
@@ -154,7 +220,7 @@ class TranscriptStream(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(poster.status_code, 200)
         self.assertEqual(poster.mimetype, "image/jpeg")
         self.assertEqual(await poster.get_data(), b"\xff\xd8poster\xff\xd9")
-        interactor.get_media.assert_awaited_once_with(42, 2, size_type="poster")
+        adapter.download_media.assert_awaited_once_with(42, 2, "poster")
 
     async def test_video_sticker_autoplays_with_custom_reaction_fallback(self):
         sticker = self.message(2, "")
@@ -215,6 +281,7 @@ class TranscriptStream(unittest.IsolatedAsyncioTestCase):
             grouped_id=None,
             out=False,
             edit_date=None,
+            replies=types.MessageReplies(0, 0, comments=True),
         )
 
         message = await MessageParser(None, media)._parse_message(
@@ -223,6 +290,7 @@ class TranscriptStream(unittest.IsolatedAsyncioTestCase):
 
         self.assertTrue(message.is_sticker)
         self.assertTrue(message.has_sticker_pack)
+        self.assertTrue(message.can_comment)
 
     def test_custom_emoji_entity_survives_message_sanitizing(self):
         text = MessageParser(None, None)._extract_text(

@@ -20,8 +20,8 @@ from src.infrastructure.tasks import (
     run_with_task_deadline,
 )
 from src.rules.models import Rule, RuleType
-from src.users.ports import UserRepository
-from src.requests import AutoreactConfigRequest, SettingsPatch
+from src.users.sqlite_repo import SqliteUserRepository
+from src.requests import parse_autoreact_config, parse_settings
 
 logger = get_logger(__name__)
 
@@ -44,7 +44,7 @@ def _reject_import_constant(_value: str) -> None:
 
 async def import_rules_from_remote(
     url: str,
-    user_repo: UserRepository,
+    user_repo: SqliteUserRepository,
     *,
     expected_account_id: int | None = None,
     token: str | None = None,
@@ -107,7 +107,7 @@ def _export_tls_context(*, trust_env: bool) -> ssl.SSLContext:
 
 async def _do_sync(
     url: str,
-    user_repo: UserRepository,
+    user_repo: SqliteUserRepository,
     expected_account_id: int,
     token: str | None,
     is_current: Callable[[], bool] | None,
@@ -200,9 +200,7 @@ async def _do_sync(
     remote_settings = data.get("user_settings", {})
     if not isinstance(remote_settings, dict):
         raise ValueError("Invalid import settings")
-    settings = (
-        SettingsPatch.from_json(remote_settings).values if remote_settings else {}
-    )
+    settings = parse_settings(remote_settings) if remote_settings else {}
 
     rules = []
     scopes = set()
@@ -226,7 +224,7 @@ async def _do_sync(
         if not isinstance(config, dict):
             raise ValueError("Invalid rule config")
         if rule_type == RuleType.AUTOREACT:
-            AutoreactConfigRequest.from_json(
+            parse_autoreact_config(
                 {
                     "chat_id": chat_id,
                     "topic_id": topic_id,

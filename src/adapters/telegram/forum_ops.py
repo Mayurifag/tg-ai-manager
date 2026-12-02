@@ -21,8 +21,14 @@ TOPIC_NAME_LOOKUP_ATTEMPTS = 3
 
 
 class ForumOps:
-    def __init__(self, client: Any) -> None:
+    def __init__(
+        self,
+        client: Any,
+        *,
+        is_current: Optional[Callable[[], bool]] = None,
+    ) -> None:
         self.client = client
+        self._is_current = is_current
         self._topic_name_cache: OrderedDict[tuple[int, int], tuple[float, str]] = (
             OrderedDict()
         )
@@ -63,6 +69,8 @@ class ForumOps:
         limit: int = 20,
         is_current: Optional[Callable[[], bool]] = None,
     ) -> ForumTopicPage:
+        is_current = is_current or self._is_current
+
         def check() -> None:
             raise_if_task_stopped()
             if is_current is not None and not is_current():
@@ -108,6 +116,8 @@ class ForumOps:
         *,
         is_current: Optional[Callable[[], bool]] = None,
     ) -> Optional[Chat]:
+        is_current = is_current or self._is_current
+
         def check() -> None:
             raise_if_task_stopped()
             if is_current is not None and not is_current():
@@ -224,6 +234,7 @@ class ForumOps:
         is_current: Optional[Callable[[], bool]] = None,
     ) -> List[Chat]:
         """Fetch all unread topics, or just the explicitly approved IDs."""
+        is_current = is_current or self._is_current
 
         def check() -> None:
             raise_if_task_stopped()

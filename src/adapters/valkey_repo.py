@@ -5,7 +5,6 @@ from typing import List, TypeVar, Generic, Dict, Any
 from dataclasses import asdict, is_dataclass, replace
 from redis.asyncio import Redis
 from src.domain.errors import LogUnavailable
-from src.domain.ports import ActionRepository, EventRepository
 from src.domain.models import ActionLog, SystemEvent
 from src.infrastructure.logging import get_logger
 from src.infrastructure.tasks import raise_if_cancelled, raise_if_task_stopped
@@ -114,7 +113,7 @@ class BaseValkeyLogRepository(Generic[T]):
             raise_if_cancelled()
 
 
-class ValkeyActionRepository(BaseValkeyLogRepository[ActionLog], ActionRepository):
+class ValkeyActionRepository(BaseValkeyLogRepository[ActionLog]):
     def __init__(self, redis_url: str, *, user_id: int = 1):
         suffix = f":{user_id}" if user_id != 1 else ""
         super().__init__(
@@ -159,7 +158,7 @@ class ValkeyActionRepository(BaseValkeyLogRepository[ActionLog], ActionRepositor
         return results
 
 
-class ValkeyEventRepository(BaseValkeyLogRepository[SystemEvent], EventRepository):
+class ValkeyEventRepository(BaseValkeyLogRepository[SystemEvent]):
     def __init__(self, redis_url: str, *, user_id: int = 1):
         suffix = f":{user_id}" if user_id != 1 else ""
         super().__init__(

@@ -7,30 +7,30 @@ from quart import Blueprint, current_app, jsonify, render_template, request
 from src.config import get_settings
 from src.container import (
     _get_tg_adapter,
+    account_check,
     account_transition,
     get_account,
-    get_chat_interactor,
     get_rule_service,
     get_user_repo,
     reload_tg_adapter,
 )
-from src.domain.errors import AccountChanged
+from src.domain.errors import AccountChanged, InheritedRuleError
 from src.rules.models import DEFAULT_AUTOREACT_EMOJI, RuleType
-from src.rules.ports import InheritedRuleError
 from src.rules.sync import RulesImportError, import_rules_from_remote
 from src.infrastructure.logging import get_logger
 from src.users.models import User
-from src.requests import optional_int, require_int
-from src.web.requests import (
-    ApplyAllTopicsRequest,
-    AutoreactConfigRequest,
+from src.requests import (
     BadRequest,
-    DebugProcessRequest,
-    SettingsPatch,
-    ToggleRuleRequest,
+    optional_int,
     optional_empty_json_body,
+    parse_apply_all_topics,
+    parse_autoreact_config,
+    parse_debug_process,
+    parse_settings,
+    parse_toggle_rule,
     query_values,
     require_account_token,
+    require_int,
 )
 
 settings_bp = Blueprint("settings", __name__)
@@ -57,17 +57,7 @@ def rule_result(rule, topic_id):
 
 async def _account_bound_read(operation):
     """Keep a settings read bound to the request's adapter."""
-    interactor = get_chat_interactor()
-    repository = getattr(request, "_account_adapter", None)
-    if repository is None:
-        raise AccountChanged()
-
-    def check() -> None:
-        interactor._ensure_repository_current(repository)
-        if _get_tg_adapter() is not repository:
-            raise AccountChanged()
-
-    check()
+    check = account_check()
     result = await operation(check)
     check()
     return result
@@ -98,7 +88,7 @@ async def settings_view():
 async def save_settings():
     repo = get_user_repo()
     try:
-        patch = SettingsPatch.from_json(await request.get_json())
+        patch = parse_settings(await request.get_json())
     except BadRequest as e:
         return bad_request(e)
 
@@ -106,11 +96,11 @@ async def save_settings():
     if not current_user:
         return jsonify({"error": "User not found"}), 404
 
-    ai_changed = bool(patch.values.keys() & {"ai_provider", "ai_prompt"})
+    ai_changed = bool(patch.keys() & {"ai_provider", "ai_prompt"})
     rule_service = get_rule_service() if ai_changed else None
     with rule_service.ai_policy_change() if rule_service else nullcontext():
         updated = await repo.update_fields(
-            current_user.id, patch.values, expected_session=current_user.session_string
+            current_user.id, patch, expected_session=current_user.session_string
         )
     if not updated:
         return jsonify({"error": "Account changed; retry the request"}), 409
@@ -175,45 +165,41 @@ async def reset_account():
 async def api_toggle_autoread():
     rule_service = get_rule_service()
     try:
-        body = ToggleRuleRequest.from_json(await request.get_json())
+        body = parse_toggle_rule(await request.get_json())
     except BadRequest as e:
         return bad_request(e)
 
     try:
-        rule = await rule_service.toggle_autoread(
-            body.chat_id, body.topic_id, body.enabled
-        )
+        rule = await rule_service.toggle_autoread(**body)
     except InheritedRuleError as e:
         return inherited_rule_error(e)
-    return rule_result(rule, body.topic_id)
+    return rule_result(rule, body["topic_id"])
 
 
 @settings_bp.route("/api/rules/ai_autoread/toggle", methods=["POST"])
 async def api_toggle_ai_autoread():
     rule_service = get_rule_service()
     try:
-        body = ToggleRuleRequest.from_json(await request.get_json())
+        body = parse_toggle_rule(await request.get_json())
     except BadRequest as e:
         return bad_request(e)
 
     try:
-        rule = await rule_service.toggle_ai_autoread(
-            body.chat_id, body.topic_id, body.enabled
-        )
+        rule = await rule_service.toggle_ai_autoread(**body)
     except InheritedRuleError as e:
         return inherited_rule_error(e)
-    return rule_result(rule, body.topic_id)
+    return rule_result(rule, body["topic_id"])
 
 
 @settings_bp.route("/api/rules/autoread/apply_all", methods=["POST"])
 async def api_apply_autoread_all_topics():
     rule_service = get_rule_service()
     try:
-        body = ApplyAllTopicsRequest.from_json(await request.get_json())
+        body = parse_apply_all_topics(await request.get_json())
     except BadRequest as e:
         return bad_request(e)
 
-    await rule_service.apply_autoread_to_all_topics(body.forum_id, body.enabled)
+    await rule_service.apply_autoread_to_all_topics(body["forum_id"], body["enabled"])
     return jsonify({"status": "ok"})
 
 
@@ -221,17 +207,15 @@ async def api_apply_autoread_all_topics():
 async def api_set_autoreact():
     rule_service = get_rule_service()
     try:
-        body = AutoreactConfigRequest.from_json(await request.get_json())
+        body = parse_autoreact_config(await request.get_json())
     except BadRequest as e:
         return bad_request(e)
 
     try:
-        rule = await rule_service.set_autoreact(
-            body.chat_id, body.topic_id, body.enabled, body.config
-        )
+        rule = await rule_service.set_autoreact(**body)
     except InheritedRuleError as e:
         return inherited_rule_error(e)
-    return rule_result(rule, body.topic_id)
+    return rule_result(rule, body["topic_id"])
 
 
 @settings_bp.route("/api/rules/autoreact/get", methods=["GET"])
@@ -264,13 +248,11 @@ async def api_get_autoreact():
 async def api_debug_process():
     rule_service = get_rule_service()
     try:
-        body = DebugProcessRequest.from_json(await request.get_json())
+        body = parse_debug_process(await request.get_json())
     except BadRequest as e:
         return bad_request(e)
 
-    result = await rule_service.simulate_process_message(
-        body.chat_id, body.msg_id, topic_id=body.topic_id
-    )
+    result = await rule_service.simulate_process_message(**body)
     return jsonify(result), 400 if "error" in result else 200
 
 

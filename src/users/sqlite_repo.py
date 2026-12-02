@@ -5,10 +5,9 @@ from src.infrastructure.db import BaseSqliteRepository
 from src.infrastructure.security import CryptoManager
 from src.rules.models import Rule
 from src.users.models import User
-from src.users.ports import UserRepository
 
 
-class SqliteUserRepository(BaseSqliteRepository, UserRepository):
+class SqliteUserRepository(BaseSqliteRepository):
     _UPDATE_FIELDS = frozenset(
         {
             "username",

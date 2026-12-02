@@ -9,26 +9,31 @@ from weakref import WeakValueDictionary
 import regex
 from telethon.errors import FloodWaitError
 
+from src.adapters.telegram.client import TelethonAdapter
+from src.adapters.valkey_repo import ValkeyActionRepository
 from src.ai.gemini import GeminiClassifier
-from src.ai.ports import AIClassifier
 from src.domain.errors import AccountChanged
 from src.domain.models import ActionLog, ChatType, Message, SystemEvent
-from src.domain.ports import ActionRepository, ChatRepository
 from src.infrastructure.action_logging import record_action
 from src.infrastructure.logging import get_logger
 from src.infrastructure.tasks import (
     raise_if_task_stopped,
     run_with_task_deadline,
 )
-from src.rules.decisions import ReactDecision, ReadDecision
-from src.rules.models import DEFAULT_AUTOREACT_EMOJI, Rule, RuleType
-from src.rules.ports import RuleRepository
+from src.rules.models import (
+    DEFAULT_AUTOREACT_EMOJI,
+    ReactDecision,
+    ReadDecision,
+    Rule,
+    RuleType,
+)
+from src.rules.sqlite_repo import SqliteRuleRepository
 from src.users.models import User
-from src.users.ports import UserRepository
+from src.users.sqlite_repo import SqliteUserRepository
 
 logger = get_logger(__name__)
 
-AIClassifierFactory = Callable[[User], AIClassifier]
+AIClassifierFactory = Callable[[User], GeminiClassifier]
 AI_MAX_INPUT_CHARACTERS = 8000
 AI_MAX_CONCURRENT = 4
 AI_TIMEOUT_SECONDS = 10
@@ -46,10 +51,10 @@ class _AIPolicyEpoch:
 class RuleService:
     def __init__(
         self,
-        rule_repo: RuleRepository,
-        action_repo: ActionRepository,
-        chat_repo: ChatRepository,
-        user_repo: UserRepository,
+        rule_repo: SqliteRuleRepository,
+        action_repo: ValkeyActionRepository,
+        chat_repo: TelethonAdapter,
+        user_repo: SqliteUserRepository,
         ai_classifier_factory: Optional[AIClassifierFactory] = None,
         *,
         gemini_api_key: Optional[str] = None,
@@ -66,9 +71,9 @@ class RuleService:
         self._ai_classifier_factory = (
             ai_classifier_factory or self._create_ai_classifier
         )
-        self._ai_classifier: Optional[AIClassifier] = None
+        self._ai_classifier: Optional[GeminiClassifier] = None
         self._ai_classifier_key: Optional[Tuple[str, str, Optional[str]]] = None
-        self._retired_ai_classifiers: list[AIClassifier] = []
+        self._retired_ai_classifiers: list[GeminiClassifier] = []
         self._ai_active = 0
         self._ai_policy_global = _AIPolicyEpoch()
         self._ai_policy_chats: WeakValueDictionary[int, _AIPolicyEpoch] = (
@@ -122,7 +127,7 @@ class RuleService:
             policy.revision += 1
 
     def _capture_ai_policy(
-        self, chat_id: int, adapter: ChatRepository, generation: int
+        self, chat_id: int, adapter: TelethonAdapter, generation: int
     ) -> Callable[[], bool]:
         global_policy = self._ai_policy_global
         chat_policy = self._ai_policy_for_chat(chat_id)
@@ -145,7 +150,7 @@ class RuleService:
         retired, self._retired_ai_classifiers = self._retired_ai_classifiers, []
         started = [False] * len(retired)
 
-        async def close_classifier(index: int, classifier: AIClassifier) -> None:
+        async def close_classifier(index: int, classifier: GeminiClassifier) -> None:
             started[index] = True
             close = getattr(classifier, "close", None)
             if close:
@@ -180,7 +185,7 @@ class RuleService:
                 client for index, client in enumerate(retired) if not started[index]
             )
 
-    def _create_ai_classifier(self, user: User) -> AIClassifier:
+    def _create_ai_classifier(self, user: User) -> GeminiClassifier:
         key = (self.gemini_api_key or "", self.gemini_model or "", user.ai_prompt)
         if self._ai_classifier_key != key or self._ai_classifier is None:
             classifier = GeminiClassifier(
@@ -396,7 +401,7 @@ class RuleService:
 
     async def _queue_automatic_read(
         self,
-        adapter: ChatRepository,
+        adapter: TelethonAdapter,
         generation: int,
         snapshot: tuple[Optional[User], list[Rule]],
         chat_id: int,
@@ -598,7 +603,7 @@ class RuleService:
         message: Message,
         *,
         snapshot: Optional[tuple[Optional[User], list[Rule]]] = None,
-        adapter: Optional[ChatRepository] = None,
+        adapter: Optional[TelethonAdapter] = None,
         generation: Optional[int] = None,
     ):
         raise_if_task_stopped()
@@ -731,7 +736,9 @@ class RuleService:
 
         return ReactDecision(True, emoji, "rule_enabled")
 
-    def _ensure_account_current(self, adapter: ChatRepository, generation: int) -> None:
+    def _ensure_account_current(
+        self, adapter: TelethonAdapter, generation: int
+    ) -> None:
         raise_if_task_stopped()
         if (
             self.chat_repo is not adapter
@@ -740,7 +747,7 @@ class RuleService:
         ):
             raise AccountChanged()
 
-    async def run_startup_scan(self, adapter: Optional[ChatRepository] = None):
+    async def run_startup_scan(self, adapter: Optional[TelethonAdapter] = None):
         raise_if_task_stopped()
         if adapter is None:
             adapter = self.chat_repo
@@ -758,7 +765,9 @@ class RuleService:
 
         await run_with_task_deadline(scan, None, name="startup_scan_run")
 
-    async def _run_startup_scan(self, adapter: ChatRepository, generation: int) -> None:
+    async def _run_startup_scan(
+        self, adapter: TelethonAdapter, generation: int
+    ) -> None:
         def check() -> None:
             self._ensure_account_current(adapter, generation)
 
@@ -872,7 +881,7 @@ class RuleService:
             check()
             logger.warning("startup_scan_failed", category=type(e).__name__)
 
-    async def reconcile_autoread(self, adapter: ChatRepository) -> None:
+    async def reconcile_autoread(self, adapter: TelethonAdapter) -> None:
         """Repair missed updates only for explicitly enabled auto-read scopes."""
         raise_if_task_stopped()
         # The recovery task may have yielded between authorizing its saved
@@ -890,7 +899,7 @@ class RuleService:
         await run_with_task_deadline(reconcile, None, name="autoread_reconciliation")
 
     async def _reconcile_autoread(
-        self, adapter: ChatRepository, generation: int
+        self, adapter: TelethonAdapter, generation: int
     ) -> None:
         def check() -> None:
             self._ensure_account_current(adapter, generation)
@@ -1045,7 +1054,7 @@ class RuleService:
 
     async def _simulate_process_message(
         self,
-        adapter: ChatRepository,
+        adapter: TelethonAdapter,
         generation: int,
         chat_id: int,
         msg_id: int,

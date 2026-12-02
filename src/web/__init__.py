@@ -7,7 +7,7 @@ from contextlib import AsyncExitStack
 # Alembic Imports
 from alembic import command
 from alembic.config import Config as AlembicConfig
-from jinja2 import select_autoescape
+from jinja2 import pass_context, select_autoescape
 from src.web.types import TypedQuart
 
 from src.adapters.telegram import TelethonAdapter
@@ -16,6 +16,7 @@ from src.brief.store import BriefStore
 from src.config import get_settings
 from src.container import account_prefix, get_account
 from src.infrastructure.html import html_to_text
+from src.infrastructure.json_data import json_serializer
 from src.infrastructure.logging import (
     configure_logging,
     configure_web_logger,
@@ -27,7 +28,6 @@ from src.infrastructure.tasks import (
     raise_if_task_stopped,
     run_with_task_deadline,
 )
-from src.jinja_filters import file_mtime_filter
 from src.users.sqlite_repo import SqliteUserRepository
 from src.web.account_runtime import (
     AccountRuntime,
@@ -37,7 +37,6 @@ from src.web.account_runtime import (
 )
 from src.web.routes import register_routes
 from src.web.routes.accounts import account_options
-from src.web.serializers import json_serializer
 from src.web.events import EventBroadcaster
 
 logger = get_logger(__name__)
@@ -121,8 +120,14 @@ def create_app() -> TypedQuart:
         enabled_extensions=("html", "htm", "xml", "xhtml", "svg", "html.j2")
     )
 
-    # Register filters
-    file_mtime_filter(app)
+    @app.template_filter("file_mtime")
+    @pass_context
+    def file_mtime(_context, path: str) -> int:
+        try:
+            return int(os.path.getmtime(os.path.join(app.root_path, path)))
+        except OSError:
+            return 0
+
     app.jinja_env.filters["plain_text"] = html_to_text
 
     @app.template_filter("to_json")
@@ -346,7 +351,7 @@ def create_app() -> TypedQuart:
             try:
                 check()
                 return await run_with_task_deadline(
-                    interactor.get_recent_events,
+                    typed_app.event_repo.get_recent_events,
                     deadline,
                     name="template_event_history",
                 )

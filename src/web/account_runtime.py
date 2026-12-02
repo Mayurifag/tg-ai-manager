@@ -65,9 +65,7 @@ def configure_account(app, account, adapter):
         gemini_model=settings.GEMINI_MODEL,
         user_id=user_id,
     )
-    account.chat_interactor = ChatInteractor(
-        adapter, account.action_repo, account.event_repo
-    )
+    account.chat_interactor = ChatInteractor(adapter, account.action_repo)
     account.managed_tasks = BackgroundTasks(logger)
     account.event_bus = bus = EventBus()
     bus.subscribe(account.chat_interactor.handle_event)

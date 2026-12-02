@@ -4,9 +4,8 @@ import json
 from quart import Blueprint, current_app, render_template, request
 
 from src.container import get_account, get_chat_interactor
-from src.requests import optional_int
+from src.requests import BadRequest, optional_int, query_values
 from src.web.events import EventBroadcaster, RESYNC, Subscription
-from src.web.requests import BadRequest, query_values
 
 events_bp = Blueprint("events", __name__)
 # Bound the lifetime of a response abandoned before iteration starts.

@@ -7,7 +7,7 @@ from src.application.interactors import CHAT_PAGE_SIZE
 from src.container import account_prefix
 from src.domain.errors import AccountChanged, TelegramUnavailable
 from src.web.account_runtime import AccountRuntime
-from src.web.requests import BadRequest, query_values
+from src.requests import BadRequest, query_values
 
 accounts_bp = Blueprint("accounts", __name__)
 

@@ -77,11 +77,31 @@ Messages
 {% endblock %}
 
 {% block content %}
+{% set can_send = (chat.type.value in ['group', 'channel'] and not topic_id) or (chat.type.value == 'forum' and topic_id) %}
 {% if brief_enabled %}<button type="button" id="brief-toggle" class="brief-button" aria-controls="private-brief" aria-expanded="false">Brief</button>{% endif %}
 <div id="loading-indicator" class="history-status" role="status" aria-live="polite" hidden>Loading older messages…</div>
-<div class="messages-container" id="messages-container">
+<div class="messages-container" id="messages-container" data-channel="{{ 'true' if chat.type.value == 'channel' else 'false' }}" data-can-send="{{ 'true' if can_send else 'false' }}">
     {% include "chat/transcript.html.j2" %}
 </div>
+
+{% if can_send %}
+<form id="message-composer" class="message-composer">
+    <div id="composer-target" class="composer-target" hidden>
+        <div>
+            <strong id="composer-target-label"></strong>
+            <span id="composer-target-text"></span>
+        </div>
+        <button type="button" id="composer-cancel" aria-label="Cancel reply">×</button>
+    </div>
+    <div class="composer-row">
+        <textarea id="composer-text" rows="1" maxlength="4096" required
+            aria-label="{{ 'Comment' if chat.type.value == 'channel' else 'Message' }}"
+            placeholder="{{ 'Select a post to comment on' if chat.type.value == 'channel' else 'Write a message' }}"
+            {% if chat.type.value == 'channel' %}disabled{% endif %}></textarea>
+        <button type="submit" id="composer-send"{% if chat.type.value == 'channel' %} disabled{% endif %}>Send</button>
+    </div>
+</form>
+{% endif %}
 
 <div id="toast" role="status" aria-live="polite"></div>
 {% if brief_enabled %}{% include "chat/brief_source.html.j2" %}{% endif %}

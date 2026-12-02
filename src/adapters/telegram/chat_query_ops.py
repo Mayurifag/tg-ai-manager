@@ -39,10 +39,13 @@ class ChatQueryOps:
         client: Any,
         parser: "MessageParser",
         media: "MediaManager",
+        *,
+        is_current: Optional[Callable[[], bool]] = None,
     ) -> None:
         self.client = client
         self._parser = parser
         self._media = media
+        self._is_current = is_current
         self._unavailable_chats: OrderedDict[int, float] = OrderedDict()
 
     async def get_chats(self) -> list[Chat]:
@@ -98,6 +101,8 @@ class ChatQueryOps:
         *,
         is_current: Optional[Callable[[], bool]] = None,
     ) -> List[Chat]:
+        is_current = is_current or self._is_current
+
         def check() -> None:
             raise_if_task_stopped()
             if is_current is not None and not is_current():
@@ -283,6 +288,8 @@ class ChatQueryOps:
     async def get_chat(
         self, chat_id: int, *, is_current: Optional[Callable[[], bool]] = None
     ) -> Optional[Chat]:
+        is_current = is_current or self._is_current
+
         def check() -> None:
             raise_if_task_stopped()
             if is_current is not None and not is_current():
@@ -389,6 +396,8 @@ class ChatQueryOps:
         *,
         is_current: Optional[Callable[[], bool]] = None,
     ) -> List[Message]:
+        is_current = is_current or self._is_current
+
         def check() -> None:
             raise_if_task_stopped()
             if is_current is not None and not is_current():
@@ -490,6 +499,7 @@ class ChatQueryOps:
         is_current: Optional[Callable[[], bool]] = None,
     ) -> Optional[MessageContext]:
         """Fetch one message and its actual forum scope for a dry run."""
+        is_current = is_current or self._is_current
 
         def check() -> None:
             raise_if_task_stopped()
@@ -544,6 +554,8 @@ class ChatQueryOps:
         *,
         is_current: Optional[Callable[[], bool]] = None,
     ) -> List[Dict[str, Any]]:
+        is_current = is_current or self._is_current
+
         def check() -> None:
             raise_if_task_stopped()
             if is_current is not None and not is_current():

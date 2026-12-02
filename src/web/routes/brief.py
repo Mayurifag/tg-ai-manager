@@ -20,15 +20,13 @@ from src.infrastructure.logging import get_logger
 from src.requests import (
     BadRequest,
     bool_value,
+    optional_empty_json_body,
     optional_int,
+    query_values,
     reject_unknown,
+    require_account_token,
     require_body,
     require_int,
-)
-from src.web.requests import (
-    optional_empty_json_body,
-    query_values,
-    require_account_token,
 )
 
 brief_bp = Blueprint("brief", __name__, url_prefix="/api/chat/<int:chat_id>/brief")

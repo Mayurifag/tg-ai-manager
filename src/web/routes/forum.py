@@ -1,11 +1,10 @@
 from datetime import datetime, timezone
 
-from quart import Blueprint, abort, current_app, render_template, request
-from src.container import _get_tg_adapter, account_path, get_chat_interactor
-from src.domain.errors import AccountChanged
+from quart import Blueprint, abort, current_app, render_template
+from src.container import account_check, account_path, get_chat_interactor
 from src.domain.models import ForumTopicCursor
 from src.infrastructure.tasks import gather_owned
-from src.web.requests import BadRequest, query_values
+from src.requests import BadRequest, query_values
 
 forum_bp = Blueprint("forum", __name__)
 
@@ -34,14 +33,7 @@ async def forum_view(chat_id: int):
             int(values[2]),
         )
     interactor = get_chat_interactor()
-    repository = getattr(request, "_account_adapter", None)
-    if repository is None:
-        raise AccountChanged()
-
-    def check() -> None:
-        interactor._ensure_repository_current(repository)
-        if _get_tg_adapter() is not repository:
-            raise AccountChanged()
+    check = account_check()
 
     async def load_chat():
         check()
@@ -81,14 +73,7 @@ async def forum_view(chat_id: int):
 )
 async def api_get_topic_card(chat_id: int, topic_id: int):
     interactor = get_chat_interactor()
-    repository = getattr(request, "_account_adapter", None)
-    if repository is None:
-        raise AccountChanged()
-
-    def check() -> None:
-        interactor._ensure_repository_current(repository)
-        if _get_tg_adapter() is not repository:
-            raise AccountChanged()
+    check = account_check()
 
     check()
     topic = await interactor.get_forum_topic(chat_id, topic_id)

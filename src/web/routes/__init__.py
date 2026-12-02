@@ -6,9 +6,8 @@ from src.container import _get_tg_adapter, account_path
 from src.domain.errors import AccountChanged, TelegramUnavailable
 from src.infrastructure.logging import get_logger
 from src.infrastructure.security import SecretStorageError
-from src.requests import BadRequest, require_int
-from src.rules.ports import InvalidRuleConfiguration
-from src.web.requests import require_account_token
+from src.requests import BadRequest, require_account_token, require_int
+from src.domain.errors import InvalidRuleConfiguration
 from src.web.routes.accounts import accounts_bp
 from src.web.routes.auth import auth_bp
 from src.web.routes.brief import brief_bp

@@ -7,18 +7,26 @@ from src.application.interactors import (
     MAX_CHAT_PAGE_SIZE,
     ChatSnapshotExpired,
 )
-from src.domain.errors import AccountChanged, LogUnavailable, ReactionBlocked
+from src.domain.errors import LogUnavailable, ReactionBlocked
+from src.domain.models import ChatType
 from src.container import (
-    _get_tg_adapter,
+    account_check,
     account_path,
+    get_action_repo,
     get_chat_interactor,
     get_rule_service,
 )
 from src.infrastructure.telegram_queue import WriteQueueFull
 from src.infrastructure.tasks import gather_owned, run_with_task_deadline
-from src.requests import optional_int
+from src.requests import (
+    BadRequest,
+    optional_int,
+    parse_mark_read,
+    parse_reaction,
+    parse_send_message,
+    query_values,
+)
 from src.rules.models import RuleType
-from src.web.requests import BadRequest, MarkReadRequest, ReactionRequest, query_values
 
 chat_bp = Blueprint("chat", __name__)
 ACTION_HISTORY_TIMEOUT = 2.0
@@ -43,16 +51,7 @@ async def _chat_list_page(
     fragment: bool = False,
 ):
     interactor = get_chat_interactor()
-    repository = getattr(request, "_account_adapter", None)
-    if repository is None:
-        raise AccountChanged()
-
-    def check() -> None:
-        interactor._ensure_repository_current(repository)
-        if _get_tg_adapter() is not repository:
-            raise AccountChanged()
-
-    check()
+    check = account_check()
     try:
         page = await interactor.get_chat_page(
             snapshot,
@@ -119,20 +118,12 @@ async def api_chats():
 
 @chat_bp.route("/actions")
 async def actions_view():
-    interactor = get_chat_interactor()
-    repository = getattr(request, "_account_adapter", None)
-    if repository is None:
-        raise AccountChanged()
-
-    def check() -> None:
-        interactor._ensure_repository_current(repository)
-        if _get_tg_adapter() is not repository:
-            raise AccountChanged()
+    check = account_check()
 
     async def load_actions():
         try:
             check()
-            return await interactor.get_action_logs()
+            return await get_action_repo().get_logs()
         finally:
             check()
 
@@ -169,14 +160,8 @@ async def topic_view(chat_id: int, topic_id: int):
 async def _chat_page(chat_id: int, topic_id: int | None):
     interactor = get_chat_interactor()
     rule_service = get_rule_service()
-    repository = getattr(request, "_account_adapter", None)
-    if repository is None:
-        raise AccountChanged()
-
-    def check() -> None:
-        interactor._ensure_repository_current(repository)
-        if _get_tg_adapter() is not repository:
-            raise AccountChanged()
+    check = account_check()
+    repository = request._account_adapter
 
     async def load_chat():
         check()
@@ -251,16 +236,7 @@ async def api_chat_history(chat_id: int):
     except BadRequest as e:
         return bad_request(e)
 
-    repository = getattr(request, "_account_adapter", None)
-    if repository is None:
-        raise AccountChanged()
-
-    def check() -> None:
-        interactor._ensure_repository_current(repository)
-        if _get_tg_adapter() is not repository:
-            raise AccountChanged()
-
-    check()
+    check = account_check()
     messages = await interactor.get_chat_messages(
         chat_id, topic_id=topic_id, offset_id=int(raw_offset)
     )
@@ -276,15 +252,70 @@ async def api_chat_history(chat_id: int):
 async def mark_read(chat_id: int):
     interactor = get_chat_interactor()
     try:
-        body = MarkReadRequest.from_json(await request.get_json())
+        topic_id = parse_mark_read(await request.get_json())
     except BadRequest as e:
         return bad_request(e)
 
     try:
-        await interactor.mark_chat_as_read(chat_id, topic_id=body.topic_id)
+        await interactor.repository.mark_as_read(chat_id, topic_id=topic_id)
     except WriteQueueFull:
         return jsonify(
             {"error": "Telegram is busy; the read was not queued. Try again."}
+        ), 503
+    return jsonify({"status": "queued"}), 202
+
+
+@chat_bp.route("/api/chat/<int(signed=True):chat_id>/messages", methods=["POST"])
+async def send_message(chat_id: int):
+    interactor = get_chat_interactor()
+    repository = request._account_adapter
+    try:
+        body = parse_send_message(await request.get_json())
+    except BadRequest as error:
+        return bad_request(error)
+
+    chat = await interactor.get_chat(chat_id)
+    if not chat:
+        return jsonify({"error": "Chat not found"}), 404
+    if chat.type not in {ChatType.GROUP, ChatType.FORUM, ChatType.CHANNEL}:
+        return jsonify(
+            {"error": "This chat does not support messages or comments"}
+        ), 400
+
+    comment = chat.type == ChatType.CHANNEL
+    if comment:
+        if body["topic_id"] is not None or body["reply_to"] is None:
+            return jsonify({"error": "Select a channel post to comment on"}), 400
+        context = await repository.get_message_context(chat_id, body["reply_to"])
+        if context is None or not context.message.can_comment:
+            return jsonify({"error": "Comments are not available for this post"}), 409
+    elif chat.type == ChatType.FORUM:
+        if body["topic_id"] is None:
+            return jsonify({"error": "Select a forum topic"}), 400
+        if body["reply_to"] is not None:
+            context = await repository.get_message_context(chat_id, body["reply_to"])
+            if (
+                context is None
+                or not context.scope_known
+                or context.topic_id != body["topic_id"]
+            ):
+                return jsonify({"error": "Reply target is not in this topic"}), 409
+        elif await repository.get_forum_topic(chat_id, body["topic_id"]) is None:
+            return jsonify({"error": "Topic not found"}), 404
+    elif body["topic_id"] is not None:
+        return jsonify({"error": "This chat does not have topics"}), 400
+
+    try:
+        await repository.send_message(
+            chat_id,
+            body["text"],
+            body["topic_id"],
+            body["reply_to"],
+            comment=comment,
+        )
+    except WriteQueueFull:
+        return jsonify(
+            {"error": "Telegram is busy; the message was not queued. Try again."}
         ), 503
     return jsonify({"status": "queued"}), 202
 
@@ -299,16 +330,7 @@ async def api_get_authors(chat_id: int):
 @chat_bp.route("/api/chat/<int(signed=True):chat_id>/card")
 async def api_get_chat_card(chat_id: int):
     interactor = get_chat_interactor()
-    repository = getattr(request, "_account_adapter", None)
-    if repository is None:
-        raise AccountChanged()
-
-    def check() -> None:
-        interactor._ensure_repository_current(repository)
-        if _get_tg_adapter() is not repository:
-            raise AccountChanged()
-
-    check()
+    check = account_check()
     chat = await interactor.get_chat(chat_id, refresh=True)
     check()
     if not chat:
@@ -345,12 +367,12 @@ async def api_get_chat_info(chat_id: int):
 async def toggle_reaction(chat_id: int, msg_id: int):
     interactor = get_chat_interactor()
     try:
-        body = ReactionRequest.from_json(await request.get_json())
+        reaction = parse_reaction(await request.get_json())
     except BadRequest as e:
         return bad_request(e)
 
     try:
-        success = await interactor.toggle_reaction(chat_id, msg_id, body.reaction)
+        success = await interactor.repository.send_reaction(chat_id, msg_id, reaction)
     except ReactionBlocked as error:
         return jsonify({"error": str(error)}), 409
     except WriteQueueFull:

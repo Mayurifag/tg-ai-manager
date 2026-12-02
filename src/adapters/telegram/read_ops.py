@@ -70,9 +70,6 @@ class ReadOps:
         self._confirmed_reads: OrderedDict[ReadKey, int] = OrderedDict()
         self._closed = False
 
-    def set_dispatch_fn(self, dispatch_fn: Optional[DispatchFn]) -> None:
-        self._dispatch_fn = dispatch_fn
-
     async def mark_as_read(
         self,
         chat_id: int,

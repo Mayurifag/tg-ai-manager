@@ -445,4 +445,5 @@ class MessageParser:
             reactions=reactions,
             grouped_id=grouped_id,
             raw_text=raw_text,
+            can_comment=bool(getattr(getattr(msg, "replies", None), "comments", False)),
         )

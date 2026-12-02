@@ -4,20 +4,21 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Optional, cast
+from typing import TYPE_CHECKING, Callable, Optional, cast
 
 from quart import current_app, has_request_context, request
 
 from src.adapters.telegram import TelethonAdapter
+from src.adapters.valkey_repo import ValkeyActionRepository
 from src.application.interactors import ChatInteractor
 from src.config import get_settings
-from src.domain.ports import ActionRepository
+from src.domain.errors import AccountChanged
 from src.infrastructure.event_bus import EventBus
 from src.domain.models import SystemEvent
 from src.infrastructure.logging import get_logger
 from src.infrastructure.tasks import raise_if_task_stopped, run_with_task_deadline
 from src.rules.service import RuleService
-from src.users.ports import UserRepository
+from src.users.sqlite_repo import SqliteUserRepository
 
 if TYPE_CHECKING:
     from src.web.types import TypedQuart
@@ -66,15 +67,30 @@ def get_chat_interactor() -> ChatInteractor:
     return get_account().chat_interactor
 
 
+def account_check() -> Callable[[], None]:
+    interactor = get_chat_interactor()
+    repository = getattr(request, "_account_adapter", None)
+    if repository is None:
+        raise AccountChanged()
+
+    def check() -> None:
+        interactor._ensure_repository_current(repository)
+        if _get_tg_adapter() is not repository:
+            raise AccountChanged()
+
+    check()
+    return check
+
+
 def get_rule_service() -> RuleService:
     return get_account().rule_service
 
 
-def get_action_repo() -> ActionRepository:
+def get_action_repo() -> ValkeyActionRepository:
     return get_account().action_repo
 
 
-def get_user_repo() -> UserRepository:
+def get_user_repo() -> SqliteUserRepository:
     return _app().user_repo
 
 

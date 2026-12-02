@@ -121,6 +121,14 @@ class Message:
     # Raw Telegram text is for decisions; text contains sanitized presentation HTML.
     raw_text: Optional[str] = None
     edit_date: Optional[datetime] = None
+    can_comment: bool = False
+
+    @property
+    def comment_target_id(self) -> Optional[int]:
+        for message in self.album_parts or [self]:
+            if message.can_comment:
+                return message.id
+        return None
 
     @property
     def media_geometry(self) -> tuple[int, int, int]:

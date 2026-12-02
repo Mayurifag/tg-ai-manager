@@ -4,13 +4,32 @@ from typing import Any, Dict, List, Optional
 
 from src.infrastructure.db import BaseSqliteRepository
 from src.infrastructure.json_data import load_json
-from src.requests import BadRequest
-from src.rules.models import Rule, RuleType
-from src.rules.ports import InheritedRuleError, InvalidRuleConfiguration, RuleRepository
-from src.rules.validation import stored_autoreact_options
+from src.domain.errors import InheritedRuleError, InvalidRuleConfiguration
+from src.requests import BadRequest, parse_autoreact_config
+from src.rules.models import DEFAULT_AUTOREACT_EMOJI, Rule, RuleType
 
 
-class SqliteRuleRepository(BaseSqliteRepository, RuleRepository):
+def stored_autoreact_options(rule: Rule) -> tuple[str, list[int]]:
+    if not isinstance(rule.config, dict):
+        raise BadRequest("Invalid autoreact configuration")
+    targets = rule.config.get("target_users")
+    if targets is None:
+        targets = []
+    request = parse_autoreact_config(
+        {
+            "chat_id": rule.chat_id,
+            "topic_id": rule.topic_id,
+            "enabled": True,
+            "config": {
+                "emoji": rule.config.get("emoji", DEFAULT_AUTOREACT_EMOJI),
+                "target_users": targets,
+            },
+        }
+    )
+    return request["config"]["emoji"], request["config"]["target_users"]
+
+
+class SqliteRuleRepository(BaseSqliteRepository):
     def __init__(self, db_path: str = "data.db", *, user_id: int = 1):
         super().__init__(db_path)
         self.user_id = user_id

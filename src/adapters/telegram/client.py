@@ -1,6 +1,6 @@
 import asyncio
 from contextlib import AsyncExitStack
-from typing import Any, Awaitable, Callable, List, Optional
+from typing import Any, Awaitable, Callable, Optional
 
 from telethon import utils
 from telethon.errors import SessionPasswordNeededError
@@ -17,10 +17,8 @@ from src.adapters.telegram.message_parser import MessageParser
 from src.adapters.telegram.query_errors import unavailable
 from src.adapters.telegram.recovering_client import RecoveringTelegramClient
 from src.adapters.telegram.stickers import StickerWorkspace
-from src.adapters.telegram.types import ITelethonClient
 from src.domain.errors import AccountChanged
-from src.domain.models import ForumTopicCursor, MediaContent, SystemEvent
-from src.domain.ports import ChatRepository
+from src.domain.models import MediaContent
 from src.infrastructure.logging import get_logger
 from src.infrastructure.tasks import raise_if_cancelled, raise_if_task_stopped
 from src.infrastructure.telegram_queue import TelegramWriteQueue
@@ -31,7 +29,7 @@ logger = get_logger(__name__)
 ADAPTER_CANCEL_CLEANUP_TIMEOUT = 0.5
 
 
-class TelethonAdapter(ChatRepository):
+class TelethonAdapter(ChatQueryOps, ForumOps, WriteOps, EventHandlers):
     def __init__(
         self,
         session_string: Optional[str],
@@ -42,7 +40,7 @@ class TelethonAdapter(ChatRepository):
     ):
         self.session = StringSession(session_string or "")
         self._source_session_string = session_string
-        self.client: ITelethonClient = RecoveringTelegramClient(
+        self.client = RecoveringTelegramClient(
             self.session, api_id, api_hash, flood_sleep_threshold=0
         )  # type: ignore
 
@@ -72,26 +70,36 @@ class TelethonAdapter(ChatRepository):
         self._media = MediaManager(self.client)
         self.stickers = StickerWorkspace(self.client, self._media, self._write_queue)
         self._parser = MessageParser(self.client, self._media)
-        self._chat_query_ops = ChatQueryOps(
-            client=self.client, parser=self._parser, media=self._media
-        )
-        self._forum_ops = ForumOps(client=self.client)
-        self._write_ops = WriteOps(
-            client=self.client,
-            parser=self._parser,
-            write_queue=self._write_queue,
-            dispatch_fn=None,
-        )
-        self._event_handlers = EventHandlers(
+
+        def is_current():
+            return not self._retired
+
+        ChatQueryOps.__init__(
+            self,
             client=self.client,
             parser=self._parser,
             media=self._media,
-            get_topic_name_fn=self._forum_ops.get_topic_name,
-            invalidate_topic_name_fn=self._forum_ops.invalidate_topic_name,
-            # Do not cache an event title after its shared lookup deadline.
-            get_topic_name_before_fn=self._forum_ops.get_topic_name,
+            is_current=is_current,
         )
-        self._write_ops.set_dispatch_fn(self._event_handlers._dispatch)
+        ForumOps.__init__(self, client=self.client, is_current=is_current)
+        WriteOps.__init__(
+            self,
+            client=self.client,
+            parser=self._parser,
+            write_queue=self._write_queue,
+            dispatch_fn=self._dispatch,
+            is_current=is_current,
+        )
+        EventHandlers.__init__(
+            self,
+            client=self.client,
+            parser=self._parser,
+            media=self._media,
+            get_topic_name_fn=self.get_topic_name,
+            invalidate_topic_name_fn=self.invalidate_topic_name,
+            # Do not cache an event title after its shared lookup deadline.
+            get_topic_name_before_fn=self.get_topic_name,
+        )
 
     @property
     def account_token(self) -> str:
@@ -206,7 +214,7 @@ class TelethonAdapter(ChatRepository):
 
     def _register_handlers(self):
         if not self._event_handler_registered:
-            self._event_handlers.register_handlers(self.client)
+            self.register_handlers(self.client)
             self._event_handler_registered = True
 
     def retire(self) -> None:
@@ -253,7 +261,7 @@ class TelethonAdapter(ChatRepository):
                         ("media", self._media.close),
                         ("write_queue", self._write_queue.stop),
                         ("stickers", self.stickers.close),
-                        ("write_operations", self._write_ops.close),
+                        ("write_operations", self.close),
                     ):
                         cleanup.push_async_callback(close_component, component, close)
                     if self._qr_task:
@@ -415,49 +423,16 @@ class TelethonAdapter(ChatRepository):
     def get_session_string(self) -> str:
         return self.session.save()
 
-    # --- ChatRepository delegation ---
-
-    async def get_chats(self):
-        return await self._chat_query_ops.get_chats()
-
-    async def get_all_unread_chats(self, chat_ids: Optional[List[int]] = None):
-        return await self._chat_query_ops.get_all_unread_chats(
-            chat_ids, is_current=lambda: not self._retired
-        )
-
-    async def get_chat(self, chat_id: int):
-        return await self._chat_query_ops.get_chat(
-            chat_id, is_current=lambda: not self._retired
-        )
-
-    async def get_messages(
-        self,
-        chat_id: int,
-        limit: int = 20,
-        topic_id: Optional[int] = None,
-        offset_id: int = 0,
-        ids: Optional[List[int]] = None,
-    ):
-        return await self._chat_query_ops.get_messages(
-            chat_id,
-            limit=limit,
-            topic_id=topic_id,
-            offset_id=offset_id,
-            ids=ids,
-            is_current=lambda: not self._retired,
-        )
-
-    async def get_message_context(self, chat_id: int, message_id: int):
-        return await self._chat_query_ops.get_message_context(
-            chat_id, message_id, is_current=lambda: not self._retired
-        )
-
     async def can_selectively_read(
         self, chat_id: int, topic_id: Optional[int], message_id: int
     ) -> bool:
         try:
-            return await self._write_ops.can_selectively_read(
-                chat_id, topic_id, message_id, is_current=lambda: not self._retired
+            return await WriteOps.can_selectively_read(
+                self,
+                chat_id,
+                topic_id,
+                message_id,
+                is_current=lambda: not self._retired,
             )
         except AccountChanged:
             raise
@@ -467,87 +442,6 @@ class TelethonAdapter(ChatRepository):
                 raise AccountChanged() from error
             raise unavailable(error) from error
 
-    async def get_recent_authors(self, chat_id: int, limit: int = 100):
-        return await self._chat_query_ops.get_recent_authors(
-            chat_id, limit, is_current=lambda: not self._retired
-        )
-
-    async def get_forum_topics(self, chat_id: int, limit: int = 20):
-        return await self._forum_ops.get_forum_topics(
-            chat_id, limit, is_current=lambda: not self._retired
-        )
-
-    async def get_forum_topics_page(
-        self, chat_id: int, cursor: Optional[ForumTopicCursor] = None
-    ):
-        return await self._forum_ops.get_forum_topics_page(
-            chat_id, cursor, is_current=lambda: not self._retired
-        )
-
-    async def get_forum_topic(self, chat_id: int, topic_id: int):
-        return await self._forum_ops.get_forum_topic(
-            chat_id, topic_id, is_current=lambda: not self._retired
-        )
-
-    async def get_unread_topics(
-        self, chat_id: int, topic_ids: Optional[List[int]] = None
-    ):
-        return await self._forum_ops.get_unread_topics(
-            chat_id, topic_ids, is_current=lambda: not self._retired
-        )
-
-    async def get_topic_name(self, chat_id: int, topic_id: int):
-        return await self._forum_ops.get_topic_name(chat_id, topic_id)
-
-    async def mark_as_read(
-        self,
-        chat_id: int,
-        topic_id: Optional[int] = None,
-        max_id: Optional[int] = None,
-    ) -> None:
-        return await self._write_ops.mark_as_read(chat_id, topic_id, max_id)
-
-    async def mark_automatic_as_read(
-        self,
-        chat_id: int,
-        topic_id: Optional[int],
-        max_id: int,
-        validate: Callable[[], Awaitable[bool]],
-        on_success: Callable[[], Awaitable[None]],
-        *,
-        selective: bool,
-        chat_name: str,
-        topic_name: Optional[str],
-    ) -> bool:
-        return await self._write_ops.mark_automatic_as_read(
-            chat_id,
-            topic_id,
-            max_id,
-            validate,
-            on_success,
-            selective=selective,
-            chat_name=chat_name,
-            topic_name=topic_name,
-        )
-
-    async def send_reaction(self, chat_id: int, msg_id: int, emoji: str) -> bool:
-        return await self._write_ops.send_reaction(chat_id, msg_id, emoji)
-
-    async def send_automatic_reaction(
-        self,
-        chat_id: int,
-        msg_id: int,
-        emoji: str,
-        validate: Callable[[], Awaitable[bool]],
-        on_complete: Callable[[Optional[bool]], Awaitable[None]],
-    ) -> bool:
-        return await self._write_ops.send_automatic_reaction(
-            chat_id, msg_id, emoji, validate, on_complete
-        )
-
-    async def get_self_premium_status(self) -> bool:
-        return await self._chat_query_ops.get_self_premium_status()
-
     async def download_media(
         self, chat_id: int, message_id: int, size_type: str = "preview"
     ) -> Optional[MediaContent]:
@@ -555,13 +449,6 @@ class TelethonAdapter(ChatRepository):
 
     async def get_chat_avatar(self, chat_id: int) -> Optional[bytes]:
         return await self._media.get_chat_avatar(chat_id)
-
-    def add_event_listener(
-        self, callback: Callable[[SystemEvent], Awaitable[None]]
-    ) -> None:
-        self._event_handlers.add_event_listener(callback)
-
-    # --- Additional methods used by routes ---
 
     async def get_custom_emoji_media(self, doc_id: int) -> Optional[MediaContent]:
         return await self._media.get_custom_emoji_media(doc_id)

@@ -12,6 +12,7 @@
 <div id="combined-feed"{% if page_number == 1 %} data-live{% endif %}>
 {% include "index/combined_chats.html.j2" %}
 </div>
+<div id="combined-feed-status" class="chat-list-status" role="status" aria-live="polite"></div>
 {% endblock %}
 {% block scripts %}
 <script src="/static/js/combined.js?t={{ 'static/js/combined.js' | file_mtime }}"></script>

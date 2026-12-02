@@ -9,7 +9,7 @@ from quart import current_app
 from src.domain.models import SystemEvent
 from src.infrastructure.html import html_to_text
 from src.infrastructure.tasks import raise_if_task_stopped
-from src.web.serializers import json_serializer
+from src.infrastructure.json_data import json_serializer
 
 MAX_EVENT_CLIENTS = 50
 EVENT_QUEUE_SIZE = 128

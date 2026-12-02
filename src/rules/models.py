@@ -23,3 +23,17 @@ class Rule:
     config: Dict[str, Any] = field(default_factory=dict)
     created_at: datetime = field(default_factory=datetime.now)
     updated_at: datetime = field(default_factory=datetime.now)
+
+
+@dataclass(frozen=True)
+class ReadDecision:
+    should_read: bool
+    reason: str = ""
+    max_id: Optional[int] = None
+
+
+@dataclass(frozen=True)
+class ReactDecision:
+    should_react: bool
+    emoji: str = ""
+    reason: str = ""

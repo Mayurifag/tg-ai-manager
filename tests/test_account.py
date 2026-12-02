@@ -10,7 +10,7 @@ from quart import jsonify
 from telethon.errors import FloodWaitError
 
 from src.adapters.telegram import TelethonAdapter
-from src.application.interactors import ChatInteractor
+from src.application.interactors import CHAT_PAGE_SIZE, ChatInteractor
 from src.config import get_settings
 from src.domain.models import Chat, ChatType
 from src.rules.models import Rule
@@ -35,7 +35,7 @@ class AccountScope(unittest.IsolatedAsyncioTestCase):
             get_chat_avatar=AsyncMock(return_value=b"avatar"),
         )
         self.app.tg_adapter = self.adapter
-        self.app.chat_interactor = ChatInteractor(self.adapter, None, None)
+        self.app.chat_interactor = ChatInteractor(self.adapter, None)
         self.user = User(username="@example", session_string="fixture", telegram_id=42)
         self.app.user_repo = SimpleNamespace(get_user=AsyncMock(return_value=self.user))
         self.client = self.app.test_client()
@@ -269,7 +269,7 @@ class AccountScope(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_asset_version_updates_without_recompiling_template(self):
-        with patch("src.jinja_filters.os.path.getmtime", return_value=100) as mtime:
+        with patch("src.web.os.path.getmtime", return_value=100) as mtime:
             template = self.app.jinja_env.from_string(
                 '{{ "static/js/stickers.js" | file_mtime }}'
             )
@@ -411,7 +411,7 @@ class AccountScope(unittest.IsolatedAsyncioTestCase):
         account = SimpleNamespace(
             account_id=2,
             tg_adapter=other,
-            chat_interactor=ChatInteractor(other, None, None),
+            chat_interactor=ChatInteractor(other, None),
             user_repo=self.app.user_repo,
             events=EventBroadcaster(prefix="/accounts/2"),
         )
@@ -457,6 +457,37 @@ class AccountScope(unittest.IsolatedAsyncioTestCase):
         del self.app.saved_account_labels[1]
         page = await self.client.get("/")
         self.assertEqual(page.location, "/accounts/all")
+
+    async def test_combined_feed_marks_the_next_page_without_pagination_links(self):
+        other = self.add_second_account()
+        self.adapter.get_chats = AsyncMock(
+            return_value=[
+                Chat(
+                    id=index,
+                    name=f"Chat {index}",
+                    unread_count=0,
+                    type=ChatType.USER,
+                    last_message_date=datetime(2026, 11, 28, tzinfo=timezone.utc),
+                )
+                for index in range(1, CHAT_PAGE_SIZE + 2)
+            ]
+        )
+        other.get_chats = AsyncMock(return_value=[])
+
+        page = await self.client.get("/accounts/all")
+        html = await page.get_data(as_text=True)
+        self.assertEqual(html.count('class="chat-card-wrapper"'), CHAT_PAGE_SIZE)
+        self.assertIn('data-next-page="2"', html)
+        self.assertNotIn("Previous chats", html)
+        self.assertNotIn("Next chats", html)
+
+        next_page = await self.client.get("/accounts/all?page=2&fragment=1")
+        next_html = await next_page.get_data(as_text=True)
+        self.assertEqual(next_html.count('class="chat-card-wrapper"'), 1)
+        self.assertIn('title="Chat 21"', next_html)
+        self.assertIn('data-next-page=""', next_html)
+        self.assertNotIn("Previous chats", next_html)
+        self.assertNotIn("Next chats", next_html)
 
     async def test_all_accounts_redirects_when_only_one_account_is_saved(self):
         self.app.saved_account_labels = {1: "@example"}

@@ -15,7 +15,7 @@ from telethon.tl.types import DocumentAttributeFilename
 from werkzeug.http import dump_options_header
 from werkzeug.utils import secure_filename
 
-from src.container import _get_tg_adapter, account_path, get_chat_interactor
+from src.container import _get_tg_adapter, account_path
 from src.adapters.telegram.media import MediaBusy, MediaTooLarge
 
 media_bp = Blueprint("media", __name__)
@@ -41,9 +41,7 @@ INLINE_MEDIA_TYPES = {
 
 
 async def _media_response(chat_id: int, msg_id: int, size_type: str):
-    content = await get_chat_interactor().get_media(
-        chat_id, msg_id, size_type=size_type
-    )
+    content = await _get_tg_adapter().download_media(chat_id, msg_id, size_type)
     if not content:
         abort(404)
     if content.data is None:
@@ -170,9 +168,7 @@ async def stream_document(chat_id: int, msg_id: int):
 
 @media_bp.route("/media/avatar/<int(signed=True):chat_id>")
 async def get_avatar(chat_id: int):
-    interactor = get_chat_interactor()
-
-    avatar = await interactor.get_chat_avatar(chat_id)
+    avatar = await _get_tg_adapter().get_chat_avatar(chat_id)
     if avatar:
         response = await make_response(avatar)
         response.mimetype = "image/jpeg"

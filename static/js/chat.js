@@ -571,6 +571,14 @@ document.getElementById("save-ar-btn").addEventListener("click", async () => {
 });
 
 const container = document.getElementById("messages-container");
+const composer = document.getElementById("message-composer");
+const composerText = document.getElementById("composer-text");
+const composerSend = document.getElementById("composer-send");
+const composerTarget = document.getElementById("composer-target");
+const composerCancel = document.getElementById("composer-cancel");
+let replyTarget = null;
+let replyButton = null;
+let sendPending = false;
 let isLoading = false;
 let allLoaded = false;
 let prefetchedHistory = null;
@@ -579,6 +587,111 @@ const MAX_RECENT_MESSAGE_CHANGES = 256;
 const recentMessageChanges = new Map(); // Missing-row edits, or null for deletions.
 const pendingMessageReactions = new Map();
 const editHistoryChecks = new WeakMap();
+
+function updateComposerAvailability() {
+  if (!composer) return;
+  const enabled = !sendPending && (!isChannel || replyTarget !== null);
+  composerText.disabled = !enabled;
+  composerSend.disabled = !enabled;
+  composerCancel.disabled = sendPending;
+  composer.setAttribute("aria-busy", String(sendPending));
+}
+
+function clearComposerTarget(restoreFocus = false) {
+  if (!composer) return;
+  const previousButton = replyButton;
+  replyTarget = null;
+  replyButton = null;
+  composerTarget.hidden = true;
+  composerText.placeholder = isChannel
+    ? "Select a post to comment on"
+    : "Write a message";
+  updateComposerAvailability();
+  if (restoreFocus && previousButton?.isConnected) previousButton.focus();
+}
+
+function selectComposerTarget(button) {
+  if (!composer || sendPending) return;
+  const id = Number(
+    isChannel ? button.dataset.commentId : button.dataset.replyId,
+  );
+  if (!Number.isSafeInteger(id) || id <= 0) return;
+  const row = button.closest(".message-row");
+  const sender = row.classList.contains("outgoing")
+    ? "your message"
+    : row.querySelector(".sender")?.textContent.trim() || "message";
+  const preview =
+    row
+      .querySelector(
+        ".text, .attachment-title, .file-attachment strong, .forwarded-from",
+      )
+      ?.textContent.trim() || "Attachment";
+  replyTarget = id;
+  replyButton = button;
+  document.getElementById("composer-target-label").textContent = isChannel
+    ? "Comment on post"
+    : `Reply to ${sender}`;
+  document.getElementById("composer-target-text").textContent = preview;
+  composerTarget.hidden = false;
+  composerText.placeholder = isChannel ? "Write a comment" : "Write a reply";
+  updateComposerAvailability();
+  composerText.focus();
+}
+
+if (composer) {
+  composerCancel.addEventListener("click", () => clearComposerTarget(true));
+  composerText.addEventListener("input", () => {
+    composerText.style.height = "auto";
+    composerText.style.height = `${Math.min(composerText.scrollHeight, 160)}px`;
+  });
+  composerText.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && replyTarget !== null && !event.isComposing) {
+      event.preventDefault();
+      clearComposerTarget();
+    } else if (
+      event.key === "Enter" &&
+      (event.ctrlKey || event.metaKey) &&
+      !event.isComposing
+    ) {
+      event.preventDefault();
+      composer.requestSubmit();
+    }
+  });
+  composer.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const text = composerText.value;
+    if (sendPending || !text.trim() || (isChannel && replyTarget === null))
+      return;
+    sendPending = true;
+    updateComposerAvailability();
+    try {
+      await requestOk(`/api/chat/${chatId}/messages`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          text,
+          topic_id: topicId,
+          reply_to: replyTarget,
+        }),
+      });
+      composerText.value = "";
+      composerText.style.height = "";
+      clearComposerTarget();
+      showToast(isChannel ? "Comment queued" : "Message queued");
+    } catch (error) {
+      console.error("Failed to queue message", error);
+      showToast(
+        error?.status
+          ? error.message
+          : "Could not confirm whether the message was queued. Check before retrying.",
+      );
+    } finally {
+      sendPending = false;
+      updateComposerAvailability();
+      if (!composerText.disabled) composerText.focus();
+    }
+  });
+}
 
 function rememberMessageUpdate(updates, id, value) {
   updates.delete(id);
@@ -1036,6 +1149,11 @@ async function loadOlderMessages() {
 
 const pendingReactions = new Set();
 container.addEventListener("click", async (event) => {
+  const respond = event.target.closest(".message-reply");
+  if (respond) {
+    selectComposerTarget(respond);
+    return;
+  }
   const button = event.target.closest(".reaction-pill");
   if (!button) return;
   const msgId = Number(button.dataset.msgId);
@@ -1174,6 +1292,17 @@ document.addEventListener("tg:event", (e) => {
   )
     return;
 
+  if (data.type === "message_sent") {
+    showToast(isChannel ? "Comment sent" : "Message sent");
+    return;
+  }
+  if (data.type === "message_failed") {
+    showToast(
+      data.text_plain || data.text || "Telegram could not send the message.",
+    );
+    return;
+  }
+
   const msgId = data.message_model?.id;
   if (
     ["edited", "deleted", "reaction_update"].includes(data.type) &&
@@ -1274,6 +1403,7 @@ document.addEventListener("tg:event", (e) => {
     keepReplyPreview(msgRow, replacement, data);
     replaceEditedRow(msgRow, replacement, msgId);
   } else if (data.type === "deleted" && msgId != null) {
+    if (replyTarget === msgId) clearComposerTarget();
     rememberMessageUpdate(recentMessageChanges, msgId, null);
     pendingMessageReactions.delete(msgId);
     const msgRow = messageRow(container, msgId);

@@ -91,13 +91,10 @@
   margin: 0.35rem 0 0;
   font-size: 0.9rem;
 }
-.combined-pages {
-  display: flex;
-  gap: 16px;
-  margin-block: 16px;
-}
-
-.combined-pages a,
 .chat-list-status a {
   color: var(--text-accent);
+}
+
+#combined-feed-end {
+  height: 1px;
 }

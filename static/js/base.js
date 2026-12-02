@@ -224,6 +224,26 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "ArrowRight") navigateLightbox(1);
 });
 
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "Tab") return;
+  const dialog = document.querySelector("dialog[open]");
+  if (!dialog) return;
+  const controls = Array.from(
+    dialog.querySelectorAll(
+      'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+    ),
+  ).filter((control) => control.getClientRects().length);
+  if (!controls.length) return;
+  const target = event.shiftKey ? controls.at(-1) : controls[0];
+  if (
+    (event.shiftKey && document.activeElement === controls[0]) ||
+    (!event.shiftKey && document.activeElement === controls.at(-1))
+  ) {
+    event.preventDefault();
+    target.focus();
+  }
+});
+
 document.addEventListener("DOMContentLoaded", () => {
   window.parseAppleEmojis(document.body);
   window.renderLocalTimes(document.body);

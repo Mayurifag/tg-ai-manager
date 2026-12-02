@@ -6,7 +6,6 @@ from time import perf_counter
 import google.genai
 from google.genai import types
 
-from src.ai.ports import AIClassifier
 from src.ai.prompts import prompt
 from src.infrastructure.json_data import load_json
 from src.infrastructure.logging import get_logger
@@ -147,9 +146,7 @@ class GeminiJSON:
         self._client.close()
 
 
-class GeminiClassifier(GeminiJSON, AIClassifier):
-    """AIClassifier implementation backed by Google Gemini via google-genai SDK."""
-
+class GeminiClassifier(GeminiJSON):
     def __init__(self, api_key: str, model: str, prompt: str | None = None) -> None:
         super().__init__(api_key, model)
         self._prompt = prompt

@@ -36,11 +36,14 @@ class WriteOps:
         parser: "MessageParser",
         write_queue: Any,
         dispatch_fn: Optional[Callable[[SystemEvent], Awaitable[None]]],
+        *,
+        is_current: Optional[Callable[[], bool]] = None,
     ) -> None:
         self.client = client
         self._parser = parser
         self._write_queue = write_queue
-        self._dispatch_fn = dispatch_fn  # patched after EventHandlers is built
+        self._dispatch_fn = dispatch_fn
+        self._is_current = is_current
         self._pending_automatic_reactions: set[tuple[int, int, str]] = set()
         self._uncertain_reactions: set[tuple[int, int]] = set()
         self._reaction_retry_at = 0.0
@@ -50,12 +53,6 @@ class WriteOps:
             write_queue=write_queue,
             dispatch_fn=dispatch_fn,
         )
-
-    def set_dispatch_fn(
-        self, dispatch_fn: Optional[Callable[[SystemEvent], Awaitable[None]]]
-    ) -> None:
-        self._dispatch_fn = dispatch_fn
-        self._read_ops.set_dispatch_fn(dispatch_fn)
 
     async def close(self) -> None:
         self._closed = True
@@ -102,9 +99,96 @@ class WriteOps:
         *,
         is_current: Optional[Callable[[], bool]] = None,
     ) -> bool:
+        is_current = is_current or self._is_current
         return await self._read_ops.can_selectively_read(
             chat_id, topic_id, message_id, is_current=is_current
         )
+
+    async def send_message(
+        self,
+        chat_id: int,
+        text: str,
+        topic_id: Optional[int] = None,
+        reply_to: Optional[int] = None,
+        *,
+        comment: bool = False,
+    ) -> None:
+        if self._closed:
+            raise RuntimeError("Write operations are closed")
+
+        async def send() -> None:
+            if self._closed:
+                return
+            try:
+                entity = await self.client.get_input_entity(chat_id)
+                if not entity:
+                    raise LookupError("Telegram did not return the chat")
+                target = reply_to or topic_id
+                if comment:
+                    await self.client.send_message(
+                        entity, text, comment_to=target, parse_mode=None
+                    )
+                else:
+                    await self.client.send_message(
+                        entity, text, reply_to=target, parse_mode=None
+                    )
+            except asyncio.CancelledError:
+                raise
+            except (errors.FloodWaitError, errors.FloodPremiumWaitError) as error:
+                seconds = max(1, error.seconds)
+                await self._notify_message(
+                    chat_id,
+                    topic_id,
+                    "message_failed",
+                    f"Telegram is limiting messages. Try again in {seconds} seconds.",
+                )
+            except Exception as error:
+                logger.warning(
+                    "send_message_failed",
+                    chat_id=chat_id,
+                    category=type(error).__name__,
+                )
+                await self._notify_message(
+                    chat_id,
+                    topic_id,
+                    "message_failed",
+                    "Telegram could not send the comment."
+                    if comment
+                    else "Telegram could not send the message.",
+                )
+            else:
+                await self._notify_message(
+                    chat_id,
+                    topic_id,
+                    "message_sent",
+                    "Comment sent" if comment else "Message sent",
+                )
+
+        await self._write_queue.enqueue(send)
+
+    async def _notify_message(
+        self, chat_id: int, topic_id: Optional[int], event_type: str, text: str
+    ) -> None:
+        if not self._dispatch_fn:
+            return
+        try:
+            await self._dispatch_fn(
+                SystemEvent(
+                    type=event_type,
+                    text=text,
+                    chat_name="",
+                    chat_id=chat_id,
+                    topic_id=topic_id,
+                )
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            logger.error(
+                "message_notification_failed",
+                chat_id=chat_id,
+                category=type(error).__name__,
+            )
 
     async def send_reaction(self, chat_id: int, msg_id: int, emoji: str) -> bool:
         if self._closed:
