@@ -22,7 +22,7 @@ from src.domain.models import (
 )
 from src.infrastructure.action_logging import record_action
 from src.infrastructure.logging import get_logger
-from src.infrastructure.tasks import raise_if_task_stopped
+from src.infrastructure.tasks import raise_if_task_stopped, run_media_prefetch
 
 
 CHAT_PAGE_SIZE = 20
@@ -256,7 +256,12 @@ class ChatInteractor:
                     revision = self._chat_list_revision
                     repository = self.repository
                     try:
+                        started = time.monotonic()
                         chats = await repository.get_chats()
+                        logger.info(
+                            "dialog_scan",
+                            duration_ms=round((time.monotonic() - started) * 1000),
+                        )
                         check()
                         if generation != self._chat_list_generation:
                             continue
@@ -344,7 +349,7 @@ class ChatInteractor:
     async def run_prefetch_workers(self) -> None:
         async with asyncio.TaskGroup() as workers:
             for _ in range(PREFETCH_WORKERS):
-                workers.create_task(self._prefetch_worker())
+                workers.create_task(run_media_prefetch(self._prefetch_worker))
 
     async def handle_event(self, event: SystemEvent) -> None:
         if event.type == "chat_list_changed":

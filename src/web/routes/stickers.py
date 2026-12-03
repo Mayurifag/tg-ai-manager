@@ -7,7 +7,6 @@ from quart import (
     abort,
     current_app,
     jsonify,
-    make_response,
     render_template,
     request,
 )
@@ -19,6 +18,7 @@ from src.adapters.telegram.sticker_rpc import StickerError
 from src.container import _get_tg_adapter, account_path
 from src.domain.errors import AccountChanged
 from src.requests import require_account_token
+from src.web.private_media import private_media
 
 stickers_bp = Blueprint("stickers", __name__)
 PACK_ID = re.compile(r"[1-9][0-9]{0,18}")
@@ -211,8 +211,8 @@ async def art(source, sticker, mode):
     item = await service.artwork(source, doc_id, mode)
     if not item:
         abort(404)
-    response = await make_response(item.data)
-    response.mimetype = item.mime_type
+    response = await private_media(item.data, item.mime_type)
+    response.vary.add("X-Account-Token")
     return response
 
 

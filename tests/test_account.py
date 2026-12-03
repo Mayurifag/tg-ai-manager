@@ -214,6 +214,19 @@ class AccountScope(unittest.IsolatedAsyncioTestCase):
         image = await self.client.get("/media/avatar/42")
         self.assertEqual(image.status_code, 200)
         self.assertEqual(await image.get_data(), b"avatar")
+        self.assertEqual(image.headers["Cache-Control"], "private, no-cache")
+        conditional = {"If-None-Match": image.headers["ETag"]}
+        cached = await self.client.get("/media/avatar/42", headers=conditional)
+        self.assertEqual(cached.status_code, 304)
+        self.assertEqual(await cached.get_data(), b"")
+        self.adapter.get_chat_avatar.return_value = b"changed"
+        changed = await self.client.get("/media/avatar/42", headers=conditional)
+        self.assertEqual(changed.status_code, 200)
+        self.assertEqual(await changed.get_data(), b"changed")
+        self.adapter.get_chat_avatar.return_value = None
+        missing = await self.client.get("/media/avatar/42", headers=conditional)
+        self.assertEqual(missing.status_code, 404)
+        self.assertEqual(missing.headers["Cache-Control"], "no-store")
 
     async def test_settings_uses_the_global_gemini_configuration(self):
         config = SimpleNamespace(

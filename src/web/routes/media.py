@@ -18,6 +18,8 @@ from werkzeug.utils import secure_filename
 from src.container import _get_tg_adapter, account_path
 from src.adapters.telegram.media import MediaBusy, MediaTooLarge
 
+from src.web.private_media import private_media
+
 media_bp = Blueprint("media", __name__)
 
 
@@ -170,11 +172,7 @@ async def stream_document(chat_id: int, msg_id: int):
 async def get_avatar(chat_id: int):
     avatar = await _get_tg_adapter().get_chat_avatar(chat_id)
     if avatar:
-        response = await make_response(avatar)
-        response.mimetype = "image/jpeg"
-        response.headers["Cache-Control"] = "no-store"
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        return response
+        return await private_media(avatar, "image/jpeg")
 
     return "", 404
 
@@ -188,16 +186,11 @@ async def get_custom_emoji(doc_id: int):
 
     content = await adapter.get_custom_emoji_media(doc_id)
     if content and content.data is not None:
-        response = await make_response(content.data)
-        response.mimetype = (
+        return await private_media(
+            content.data,
             content.mime_type
             if content.mime_type in INLINE_MEDIA_TYPES
-            else "application/octet-stream"
+            else "application/octet-stream",
         )
-        if response.mimetype == "application/octet-stream":
-            response.headers["Content-Disposition"] = "attachment"
-        response.headers["Cache-Control"] = "no-store"
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        return response
 
     return "", 404

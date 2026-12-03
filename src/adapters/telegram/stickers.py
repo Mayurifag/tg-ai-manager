@@ -12,6 +12,7 @@ from src.adapters.telegram.sticker_rpc import StickerError, StickerRPC, Uncertai
 from src.adapters.telegram.sticker_similarity import scan_duplicates
 from src.domain.errors import AccountChanged
 from src.infrastructure.logging import get_logger
+from src.infrastructure.tasks import run_media_prefetch
 
 logger = get_logger(__name__)
 STATUS_TTL = 900
@@ -95,7 +96,7 @@ class StickerWorkspace:
         ):
             return
         self._prefetch_after = now + PREFETCH_INTERVAL
-        self._prefetch_task = asyncio.create_task(self._prefetch())
+        self._prefetch_task = asyncio.create_task(run_media_prefetch(self._prefetch))
 
     async def _prefetch(self):
         try:

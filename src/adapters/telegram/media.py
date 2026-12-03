@@ -2,7 +2,7 @@ import asyncio
 import io
 import os
 import time
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from dataclasses import dataclass
 from typing import Any, AsyncIterator, Optional
 from weakref import WeakSet
@@ -22,6 +22,7 @@ from src.adapters.telegram.query_errors import unavailable
 from src.domain.errors import TelegramUnavailable
 from src.domain.models import MediaContent
 from src.infrastructure.logging import get_logger
+from src.infrastructure.tasks import media_prefetch, run_media_prefetch
 
 logger = get_logger(__name__)
 MESSAGE_REFERENCE_TTL = 300
@@ -176,6 +177,9 @@ class MediaManager:
         self._limit = max(1, int(os.getenv("CACHE_MAX_SIZE_MB", "128"))) * 1024 * 1024
         self._cache: OrderedDict[tuple, tuple[float, MediaContent]] = OrderedDict()
         self._cache_size = 0
+        self._cache_counts = Counter()
+        self._cache_report_at = time.monotonic() + 60
+        self._background_downloads = set()
         self._messages: OrderedDict[tuple[int, int], tuple[float, Any]] = OrderedDict()
         self._message_generations: OrderedDict[int, int] = OrderedDict()
         self._message_generation_epoch = 0
@@ -216,6 +220,14 @@ class MediaManager:
         self._cache[key] = (time.monotonic(), item)
         self._cache_size += len(item.data)
 
+    def _count(self, outcome: str) -> None:
+        self._cache_counts[outcome] += 1
+        now = time.monotonic()
+        if now >= self._cache_report_at:
+            logger.info("media_cache_activity", **self._cache_counts)
+            self._cache_counts.clear()
+            self._cache_report_at = now + 60
+
     async def _shared(
         self, key: tuple, download, *, immutable_cache_key: tuple | None = None
     ) -> Optional[MediaContent]:
@@ -224,6 +236,7 @@ class MediaManager:
         cache_key = immutable_cache_key if immutable_cache_key is not None else key
         cached = self._get(cache_key)
         if cached is not None:
+            self._count("prefetch_hit" if media_prefetch.get() else "foreground_hit")
             return cached
         task = self._downloads.get(key)
         if task is None:
@@ -244,13 +257,21 @@ class MediaManager:
                 if not completed.cancelled():
                     completed.exception()  # A shielded caller may have disconnected.
                 self._download_tasks.discard(completed)
+                self._background_downloads.discard(completed)
                 if self._downloads.get(key) is completed:
                     self._downloads.pop(key, None)
 
             task = asyncio.create_task(run())
+            if media_prefetch.get():
+                self._background_downloads.add(task)
+                self._count("prefetch_load")
+            else:
+                self._count("foreground_load")
             self._downloads[key] = task
             self._download_tasks.add(task)
             task.add_done_callback(finished)
+        elif not media_prefetch.get() and task in self._background_downloads:
+            self._count("foreground_joined_prefetch")
         item = await asyncio.shield(task)
         return None if self._closed else item
 
@@ -505,7 +526,7 @@ class MediaManager:
             {task for task in self._preview_workers if task.done()}
         )
         while not self._preview_queue.empty() and len(self._preview_workers) < 3:
-            task = asyncio.create_task(self._preview_worker())
+            task = asyncio.create_task(run_media_prefetch(self._preview_worker))
             self._preview_workers.add(task)
             task.add_done_callback(self._preview_workers.discard)
 

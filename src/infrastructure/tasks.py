@@ -7,6 +7,12 @@ from weakref import ReferenceType, ref
 
 T = TypeVar("T")
 U = TypeVar("U")
+media_prefetch = ContextVar("media_prefetch", default=False)
+
+
+async def run_media_prefetch(operation: Callable[[], Awaitable[T]]) -> T:
+    with media_prefetch.set(True):
+        return await operation()
 
 
 def raise_if_cancelled() -> None:

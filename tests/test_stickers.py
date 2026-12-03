@@ -483,7 +483,19 @@ class StickerThumbnails(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(response.status_code, 200)
             self.assertEqual(response.mimetype, "image/webp")
-            self.assertEqual(response.headers["Cache-Control"], "no-store")
+            self.assertEqual(response.headers["Cache-Control"], "private, no-cache")
+            self.assertIn("X-Account-Token", response.vary)
+            checked = await client.get(
+                f"/api/stickers/art/{ref}/{mode}",
+                headers={**headers, "If-None-Match": response.headers["ETag"]},
+            )
+            self.assertEqual(checked.status_code, 304)
+            self.assertEqual(await checked.get_data(), b"")
+            denied = await client.get(
+                f"/api/stickers/art/{ref}/{mode}",
+                headers={"If-None-Match": response.headers["ETag"]},
+            )
+            self.assertEqual(denied.status_code, 409)
             return await response.get_data()
 
         async with app.test_app():

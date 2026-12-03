@@ -1,5 +1,6 @@
 import asyncio
 import secrets
+import time
 
 from quart import Blueprint, current_app, redirect, render_template, request
 
@@ -8,8 +9,10 @@ from src.container import account_prefix
 from src.domain.errors import AccountChanged, TelegramUnavailable
 from src.web.account_runtime import AccountRuntime
 from src.requests import BadRequest, query_values
+from src.infrastructure.logging import get_logger
 
 accounts_bp = Blueprint("accounts", __name__)
+logger = get_logger(__name__)
 
 
 def account_options(app):
@@ -135,7 +138,8 @@ async def feed():
     page = int(raw_page)
     end = page * CHAT_PAGE_SIZE
     offset = 0 if through == "1" else end - CHAT_PAGE_SIZE
-    return await render_template(
+    started = time.monotonic()
+    result = await render_template(
         "index/combined_chats.html.j2" if fragment == "1" else "index/combined.html.j2",
         rows=items[offset:end],
         unavailable=unavailable,
@@ -144,3 +148,9 @@ async def feed():
         has_next=end < len(items),
         available=bool(items),
     )
+    logger.info(
+        "feed_render",
+        view="combined",
+        duration_ms=round((time.monotonic() - started) * 1000),
+    )
+    return result

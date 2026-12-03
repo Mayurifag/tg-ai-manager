@@ -1,4 +1,5 @@
 import asyncio
+import time
 
 from quart import Blueprint, abort, current_app, jsonify, render_template, request
 
@@ -17,6 +18,7 @@ from src.container import (
     get_rule_service,
 )
 from src.infrastructure.telegram_queue import WriteQueueFull
+from src.infrastructure.logging import get_logger
 from src.infrastructure.tasks import gather_owned, run_with_task_deadline
 from src.requests import (
     BadRequest,
@@ -29,6 +31,7 @@ from src.requests import (
 from src.rules.models import RuleType
 
 chat_bp = Blueprint("chat", __name__)
+logger = get_logger(__name__)
 ACTION_HISTORY_TIMEOUT = 2.0
 
 
@@ -65,16 +68,27 @@ async def _chat_list_page(
         check()
         return jsonify({"error": "Chat list expired"}), 410
     check()
+    started = time.monotonic()
     if fragment:
         template = current_app.jinja_env.get_template("partials/chat_cards.html.j2")
         html = await template.render_async(
             chats=page.chats, account_path_prefix=account_path("")
         )
         check()
+        logger.info(
+            "feed_render",
+            view="fragment",
+            duration_ms=round((time.monotonic() - started) * 1000),
+        )
         return jsonify(
             {"html": html, "snapshot": page.snapshot, "next_offset": page.next_offset}
         )
     result = await render_template("index/index.html.j2", page=page)
+    logger.info(
+        "feed_render",
+        view="single",
+        duration_ms=round((time.monotonic() - started) * 1000),
+    )
     check()
     return result
 

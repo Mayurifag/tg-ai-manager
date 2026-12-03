@@ -1,6 +1,11 @@
 (() => {
   const selector = "img[data-media-src]";
   const pending = new Set();
+  const cache = new Map();
+  const loading = new Map();
+  const limit = 8 * 1024 * 1024;
+  let bytes = 0;
+  let generation = 0;
   let nextStart = 0;
   let timer;
 
@@ -12,23 +17,98 @@
   function start() {
     timer = undefined;
     if (document.hidden) return;
-    let source;
+    let started = false;
     for (const image of pending) {
       if (!image.isConnected || !image.dataset.mediaSrc) {
         pending.delete(image);
         continue;
       }
-      source ??= image.dataset.mediaSrc;
-      if (image.dataset.mediaSrc !== source) continue;
+      const source = image.dataset.mediaSrc;
+      let entry = cache.get(source);
+      if (entry && entry.until <= performance.now()) {
+        bytes -= entry.blob.size;
+        cache.delete(source);
+        entry = undefined;
+      }
+      const active = loading.get(source);
+      if (!entry && !active && (started || loading.size >= 4)) continue;
       pending.delete(image);
       visibility.unobserve(image);
       image.loading = "eager";
-      image.src = source;
       delete image.dataset.mediaSrc;
+      if (entry) {
+        cache.delete(source);
+        cache.set(source, entry);
+        show(image, entry.blob);
+      } else if (active) {
+        active.add(image);
+      } else {
+        started = true;
+        const images = new Set([image]);
+        loading.set(source, images);
+        void load(source, images, generation);
+      }
     }
-    if (source) nextStart = performance.now() + 650;
-    schedule();
+    if (started) nextStart = performance.now() + 650;
+    if (loading.size < 4) schedule();
   }
+
+  function show(image, blob) {
+    if (!image.isConnected) return;
+    const url = URL.createObjectURL(blob);
+    function release() {
+      image.removeEventListener("load", release);
+      image.removeEventListener("error", release);
+      URL.revokeObjectURL(url);
+    }
+    image.addEventListener("load", release);
+    image.addEventListener("error", release);
+    image.src = url;
+  }
+
+  async function load(source, images, version) {
+    try {
+      const response = await fetch(source, {
+        mode: "same-origin",
+        redirect: "error",
+        signal: AbortSignal.timeout(20_000),
+      });
+      if (
+        !response.ok ||
+        !response.headers.get("Content-Type")?.startsWith("image/")
+      )
+        throw new Error("Image unavailable");
+      const blob = await response.blob();
+      if (generation !== version) return;
+      if (blob.size <= limit) {
+        while (cache.size && (bytes + blob.size > limit || cache.size >= 256)) {
+          const oldest = cache.keys().next().value;
+          bytes -= cache.get(oldest).blob.size;
+          cache.delete(oldest);
+        }
+        const ttl = source.includes("/media/avatar/") ? 60_000 : 300_000;
+        cache.set(source, { blob, until: performance.now() + ttl });
+        bytes += blob.size;
+      }
+      for (const image of images) show(image, blob);
+    } catch {
+      for (const image of images)
+        if (image.isConnected) image.dispatchEvent(new Event("error"));
+    } finally {
+      if (loading.get(source) === images) loading.delete(source);
+      schedule();
+    }
+  }
+
+  window.addEventListener("pagehide", () => {
+    generation++;
+    bytes = 0;
+    cache.clear();
+    loading.clear();
+  });
+  window.addEventListener("pageshow", (event) => {
+    if (event.persisted) location.reload();
+  });
 
   const visibility = new IntersectionObserver((entries) => {
     for (const { target, isIntersecting } of entries) {
