@@ -93,6 +93,8 @@ def configure_account(app, account, adapter):
 
 def start_account_jobs(account):
     tasks = account.managed_tasks
+    if account.tg_adapter.is_connected():
+        tasks.create(account.chat_interactor.get_chat_list(), "warm_dialog_list")
     tasks.create(
         account.rule_service.run_startup_scan(account.tg_adapter), "startup_scan"
     )

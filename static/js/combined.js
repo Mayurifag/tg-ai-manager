@@ -25,6 +25,44 @@ if (combinedFeed && combinedStatus) {
     return `${card.dataset.accountId}:${card.dataset.chatId}`;
   }
 
+  const markup = new WeakMap();
+  function remember(card) {
+    markup.set(card, card.outerHTML);
+  }
+  Array.from(getChatList().children).forEach(remember);
+
+  function updateFragment(html) {
+    const fragment = document.createElement("template");
+    fragment.innerHTML = html;
+    const incoming = fragment.content.querySelector(".chat-list");
+    const list = getChatList();
+    const existing = new Map(
+      Array.from(list.children, (card) => [cardKey(card), card]),
+    );
+    let cursor = list.firstElementChild;
+    for (const card of Array.from(incoming.children)) {
+      const key = cardKey(card);
+      const old = existing.get(key);
+      let next = old;
+      if (!old || markup.get(old) !== card.outerHTML) {
+        remember(card);
+        window.parseAppleEmojis(card);
+        next = card;
+      }
+      if (next !== cursor) list.insertBefore(next, cursor);
+      if (old && old !== next) old.remove();
+      cursor = next.nextElementSibling;
+      existing.delete(key);
+    }
+    for (const obsolete of existing.values()) obsolete.remove();
+    for (const node of Array.from(combinedFeed.children))
+      if (node !== list) node.remove();
+    while (fragment.content.firstElementChild !== incoming)
+      list.before(fragment.content.firstElementChild);
+    while (incoming.nextElementSibling)
+      combinedFeed.append(incoming.nextElementSibling);
+  }
+
   function redirectToRemainingAccount(response) {
     if (response.status !== 204) return false;
     const destination = response.headers.get("X-Account-Redirect");
@@ -75,7 +113,6 @@ if (combinedFeed && combinedStatus) {
       if (!incomingList || !incomingEnd || !chatList)
         throw new Error("Invalid chat page");
 
-      window.parseAppleEmojis(incomingList);
       const existing = new Set(
         Array.from(chatList.children, (card) => cardKey(card)),
       );
@@ -83,6 +120,8 @@ if (combinedFeed && combinedStatus) {
         const key = cardKey(card);
         if (existing.has(key)) continue;
         existing.add(key);
+        remember(card);
+        window.parseAppleEmojis(card);
         chatList.appendChild(card);
       }
 
@@ -134,9 +173,8 @@ if (combinedFeed && combinedStatus) {
           (card) => card.getBoundingClientRect().bottom > 0,
         );
         const top = anchor?.getBoundingClientRect().top;
-        combinedFeed.innerHTML = html;
+        updateFragment(html);
         lastFragment = html;
-        window.parseAppleEmojis(combinedFeed);
         if (anchor && window.scrollY > 0) {
           const replacement = Array.from(getChatList().children).find(
             (card) => cardKey(card) === cardKey(anchor),
