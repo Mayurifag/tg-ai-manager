@@ -6,18 +6,45 @@
   const limit = 8 * 1024 * 1024;
   let bytes = 0;
   let generation = 0;
-  let nextStart = 0;
+  const burst = 12;
+  const refillMs = 650;
+  const maxActive = 6;
+  let credits = burst;
+  let updated = performance.now();
   let timer;
+  const budgetKey = "tg-visible-media-budget";
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(budgetKey));
+    if (Number.isFinite(saved?.credits) && Number.isFinite(saved.at))
+      credits = Math.min(
+        burst,
+        Math.max(0, saved.credits) +
+          Math.max(0, Date.now() - saved.at) / refillMs,
+      );
+  } catch {}
+
+  function refill() {
+    const now = performance.now();
+    credits = Math.min(burst, credits + (now - updated) / refillMs);
+    updated = now;
+  }
 
   function schedule() {
-    if (timer !== undefined || !pending.size || document.hidden) return;
-    timer = setTimeout(start, Math.max(0, nextStart - performance.now()));
+    if (
+      timer !== undefined ||
+      !pending.size ||
+      document.hidden ||
+      loading.size >= maxActive
+    )
+      return;
+    refill();
+    timer = setTimeout(start, Math.ceil(Math.max(0, 1 - credits) * refillMs));
   }
 
   function start() {
     timer = undefined;
     if (document.hidden) return;
-    let started = false;
+    refill();
     for (const image of pending) {
       if (!image.isConnected || !image.dataset.mediaSrc) {
         pending.delete(image);
@@ -31,7 +58,8 @@
         entry = undefined;
       }
       const active = loading.get(source);
-      if (!entry && !active && (started || loading.size >= 4)) continue;
+      if (!entry && !active && (credits < 1 || loading.size >= maxActive))
+        continue;
       pending.delete(image);
       visibility.unobserve(image);
       image.loading = "eager";
@@ -43,14 +71,13 @@
       } else if (active) {
         active.add(image);
       } else {
-        started = true;
+        credits -= 1;
         const images = new Set([image]);
         loading.set(source, images);
         void load(source, images, generation);
       }
     }
-    if (started) nextStart = performance.now() + 650;
-    if (loading.size < 4) schedule();
+    schedule();
   }
 
   function show(image, blob) {
@@ -101,6 +128,13 @@
   }
 
   window.addEventListener("pagehide", () => {
+    refill();
+    try {
+      sessionStorage.setItem(
+        budgetKey,
+        JSON.stringify({ credits, at: Date.now() }),
+      );
+    } catch {}
     generation++;
     bytes = 0;
     cache.clear();
