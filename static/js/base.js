@@ -55,6 +55,7 @@ window.parseAppleEmojis = function (container) {
   window.renderCustomEmojis(container);
   window.twemoji?.parse(container, {
     callback: function (icon) {
+      if (!icon) return false;
       const points = icon.split("-");
       let filename = points.map((point) => point.padStart(4, "0")).join("-");
       // Apple filenames retain variation selectors that Twemoji normalizes.

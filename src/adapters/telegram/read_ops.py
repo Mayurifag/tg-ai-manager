@@ -417,10 +417,30 @@ class ReadOps:
                 if self._closed or not valid:
                     return False
             if topic_id is None:
-                await self._read_chat(input_peer, max_id)
+                result = await self.client.send_read_acknowledge(
+                    input_peer, max_id=max_id
+                )
             else:
-                await self._read_topic(input_peer, topic_id, max_id)
+                result = await self.client(
+                    functions.messages.ReadDiscussionRequest(
+                        peer=input_peer, msg_id=topic_id, read_max_id=max_id
+                    )
+                )
             raise_if_task_stopped()
+            applied = result is True or (
+                topic_id is None and isinstance(result, types.messages.AffectedMessages)
+            )
+            if not applied:
+                if result is not False:
+                    raise ReadNotConfirmed(response=result)
+                async with asyncio.timeout(POST_READ_UPDATE_TIMEOUT):
+                    _, state = await self._scope_unread_state(
+                        chat_id, topic_id, check=raise_if_task_stopped
+                    )
+                if state is None or state[0] < max_id:
+                    raise ReadNotConfirmed(response=result)
+                if self._closed:
+                    return False
 
         except errors.FloodWaitError:
             raise_if_task_stopped()
@@ -444,7 +464,7 @@ class ReadOps:
         if len(self._confirmed_reads) > MAX_CONFIRMED_READ_KEYS:
             self._confirmed_reads.popitem(last=False)
         logger.info(
-            "mark_as_read_completed",
+            "mark_as_read_completed" if applied else "mark_as_read_state_confirmed",
             chat_id=chat_id,
             topic_id=topic_id,
             max_id=max_id,
@@ -457,35 +477,12 @@ class ReadOps:
         self._emit_read(
             key,
             max_id,
-            origin,
+            origin if applied or origin == "manual" else "remote",
             chat_name=chat_name,
             topic_name=topic_name,
         )
         raise_if_task_stopped()
-        return True
-
-    async def _read_chat(self, input_peer: Any, max_id: int) -> None:
-        result = await self.client.send_read_acknowledge(input_peer, max_id=max_id)
-        raise_if_task_stopped()
-        if result is not True and not isinstance(
-            result, types.messages.AffectedMessages
-        ):
-            raise ReadNotConfirmed(response=result)
-
-    async def _read_topic(
-        self,
-        input_peer: Any,
-        topic_id: int,
-        max_id: int,
-    ) -> None:
-        result = await self.client(
-            functions.messages.ReadDiscussionRequest(
-                peer=input_peer, msg_id=topic_id, read_max_id=max_id
-            )
-        )
-        raise_if_task_stopped()
-        if result is not True:
-            raise ReadNotConfirmed(response=result)
+        return applied
 
     async def _notify(self, operation) -> None:
         try:

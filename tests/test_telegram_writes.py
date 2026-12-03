@@ -3,7 +3,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from telethon import errors, types
+from telethon import errors, functions, types, utils
 
 from src.adapters.telegram.chat_query_ops import ChatQueryOps
 from src.adapters.telegram.event_handlers import EventHandlers
@@ -141,6 +141,77 @@ class TelegramWrites(unittest.IsolatedAsyncioTestCase):
         for still_eligible in (True, False):
             with self.subTest(still_eligible=still_eligible):
                 await self.check_selective_read_retry(still_eligible)
+
+    async def test_false_automatic_read_ack_checks_the_server_read_bound(self):
+        peer = types.InputPeerChannel(42, 1)
+        chat_id = utils.get_peer_id(peer)
+
+        for read_max in (8, 9):
+            with self.subTest(read_max=read_max):
+                requests, events = [], []
+                received = asyncio.Event()
+
+                class Client:
+                    get_input_entity = AsyncMock(return_value=peer)
+                    send_read_acknowledge = AsyncMock(return_value=False)
+
+                    async def __call__(self, request):
+                        requests.append(request)
+                        return SimpleNamespace(
+                            dialogs=[
+                                SimpleNamespace(
+                                    peer=types.PeerChannel(42),
+                                    read_inbox_max_id=read_max,
+                                    unread_count=10 - read_max,
+                                    top_message=10,
+                                )
+                            ]
+                        )
+
+                async def receive(event):
+                    events.append(event)
+                    received.set()
+
+                on_success = AsyncMock()
+                client, queue = Client(), TelegramWriteQueue()
+                ops = ReadOps(client, queue, receive)
+                await queue.start()
+                try:
+                    async with asyncio.timeout(2):
+                        await ops.mark_automatic_as_read(
+                            chat_id,
+                            None,
+                            9,
+                            AsyncMock(return_value=True),
+                            on_success,
+                            selective=False,
+                            chat_name="Fixture",
+                            topic_name=None,
+                        )
+                        await queue._queue.join()
+                        client.send_read_acknowledge.assert_awaited_once_with(
+                            peer, max_id=9
+                        )
+                        self.assertEqual(len(requests), 1)
+                        self.assertIsInstance(
+                            requests[0], functions.messages.GetPeerDialogsRequest
+                        )
+                        self.assertEqual(requests[0].peers[0].peer, peer)
+                        if read_max == 9:
+                            await received.wait()
+                            self.assertEqual(
+                                [
+                                    (e.type, e.read_origin, e.read_through)
+                                    for e in events
+                                ],
+                                [("read", "remote", 9)],
+                            )
+                        else:
+                            self.assertFalse(events)
+                        on_success.assert_not_awaited()
+                finally:
+                    await queue.stop()
+                    await ops.close()
 
     async def check_selective_read_retry(self, still_eligible):
         limited, rechecked, unrelated, completed = (asyncio.Event() for _ in range(4))
