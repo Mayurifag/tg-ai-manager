@@ -659,6 +659,40 @@ class AccountScope(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await image.get_data(), b"second-avatar")
         self.adapter.get_chat_avatar.assert_not_called()
 
+    async def test_batch_uses_one_account_and_revalidates_current_content(self):
+        other = self.add_second_account()
+        other.get_chat_avatar.side_effect = lambda i: (
+            b"secondary photo" if i == 42 else None
+        )
+        url = "/accounts/2/media/images/avatar?ids=-7,42"
+        image = await self.client.get(url)
+        self.assertEqual(image.status_code, 200)
+        self.assertIn(b'name="42"; filename="image"', await image.get_data())
+        self.assertNotIn(b'name="-7"', await image.get_data())
+        self.assertIn(b"secondary photo", await image.get_data())
+        self.assertEqual(image.headers["Cache-Control"], "private, no-cache")
+        headers = {"If-None-Match": image.headers["ETag"]}
+        self.assertEqual((await self.client.get(url, headers=headers)).status_code, 304)
+        self.adapter.get_chat_avatar.assert_not_called()
+        other.get_chat_avatar.reset_mock()
+        for ids in ("1,2,3,4,5", "1,1", "0", "9999999999999999999", "2,x"):
+            self.assertEqual(
+                (
+                    await self.client.get(f"/accounts/2/media/images/avatar?ids={ids}")
+                ).status_code,
+                400,
+            )
+        other.get_chat_avatar.assert_not_called()
+
+        def retire(_):
+            other._retired = True
+            return b"retired photo"
+
+        other.get_chat_avatar.side_effect = retire
+        retired = await self.client.get(url, headers=headers)
+        self.assertEqual(retired.status_code, 409)
+        self.assertNotIn(b"photo", await retired.get_data())
+
     async def test_secondary_account_reconciles_its_autoread_rules(self):
         adapter = SimpleNamespace(
             _retired=False,

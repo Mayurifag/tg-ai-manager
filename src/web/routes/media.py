@@ -1,3 +1,4 @@
+import asyncio
 import re
 from urllib.parse import quote
 
@@ -15,8 +16,10 @@ from telethon.tl.types import DocumentAttributeFilename
 from werkzeug.http import dump_options_header
 from werkzeug.utils import secure_filename
 
-from src.container import _get_tg_adapter, account_path
+from src.container import _get_tg_adapter, account_check, account_path
 from src.adapters.telegram.media import MediaBusy, MediaTooLarge
+from src.domain.errors import TelegramUnavailable
+from src.requests import BadRequest, query_values, require_int
 
 from src.web.private_media import private_media
 
@@ -166,6 +169,85 @@ async def stream_document(chat_id: int, msg_id: int):
         if stream is not None:
             await stream.aclose()
         raise
+
+
+@media_bp.get("/media/images/<any(avatar,custom_emoji):kind>")
+async def visible_images(kind: str):
+    try:
+        raw = query_values({"ids"}).get("ids", "").split(",")
+        if not 1 <= len(raw) <= 4 or len(set(raw)) != len(raw):
+            raise BadRequest("Expected up to four distinct image IDs")
+        ids = [require_int({"id": value}, "id") for value in raw]
+        if any(
+            str(i) != value or (kind == "custom_emoji" and i < 0)
+            for i, value in zip(ids, raw, strict=True)
+        ):
+            raise BadRequest("Invalid image ID")
+    except BadRequest as error:
+        return jsonify(error=str(error)), 400
+    adapter = _get_tg_adapter()
+    check = account_check()
+    boundary = b"tg-visible-image-part"
+
+    async def part(image_id: int):
+        if kind == "avatar":
+            data = await adapter.get_chat_avatar(image_id)
+            mime = "image/jpeg"
+        else:
+            item = await adapter.get_custom_emoji_media(image_id)
+            data = (
+                item.data
+                if item
+                and item.mime_type in INLINE_MEDIA_TYPES
+                and item.mime_type.startswith("image/")
+                else None
+            )
+            mime = item.mime_type if data else None
+        check()
+        if not data:
+            return b""
+        field = f'Content-Disposition: form-data; name="{image_id}"'.encode()
+        if (len(data) > 512 * 1024 and len(ids) > 1) or boundary in data:
+            return b"--" + boundary + b"\r\n" + field + b"\r\n\r\nsingle\r\n"
+        return (
+            b"--"
+            + boundary
+            + b"\r\n"
+            + field
+            + b'; filename="image"\r\nContent-Type: '
+            + mime.encode()
+            + b"\r\n\r\n"
+            + data
+            + b"\r\n"
+        )
+
+    tasks = [asyncio.create_task(part(i)) for i in ids]
+    try:
+        parts = await asyncio.gather(*tasks, return_exceptions=True)
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+    check()
+    successful = []
+    failure = None
+    for part_result in parts:
+        if isinstance(part_result, (MediaBusy, MediaTooLarge, TelegramUnavailable)):
+            failure = part_result
+        elif isinstance(part_result, BaseException):
+            raise part_result
+        else:
+            successful.append(part_result)
+    if failure and not any(successful):
+        raise failure
+    body = b"".join(successful) + b"--" + boundary + b"--\r\n"
+    response = (
+        await make_response(body)
+        if failure
+        else await private_media(body, "multipart/form-data")
+    )
+    response.content_type = "multipart/form-data; boundary=" + boundary.decode()
+    return response
 
 
 @media_bp.route("/media/avatar/<int(signed=True):chat_id>")

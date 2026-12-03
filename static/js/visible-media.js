@@ -6,76 +6,54 @@
   const limit = 8 * 1024 * 1024;
   let bytes = 0;
   let generation = 0;
-  const burst = 12;
-  const refillMs = 650;
-  const maxActive = 6;
-  let credits = burst;
-  let updated = performance.now();
-  let timer;
-  const budgetKey = "tg-visible-media-budget";
-  try {
-    const saved = JSON.parse(sessionStorage.getItem(budgetKey));
-    if (Number.isFinite(saved?.credits) && Number.isFinite(saved.at))
-      credits = Math.min(
-        burst,
-        Math.max(0, saved.credits) +
-          Math.max(0, Date.now() - saved.at) / refillMs,
-      );
-  } catch {}
-
-  function refill() {
-    const now = performance.now();
-    credits = Math.min(burst, credits + (now - updated) / refillMs);
-    updated = now;
-  }
+  let batches = 0;
+  let scheduled = false;
 
   function schedule() {
-    if (
-      timer !== undefined ||
-      !pending.size ||
-      document.hidden ||
-      loading.size >= maxActive
-    )
-      return;
-    refill();
-    timer = setTimeout(start, Math.ceil(Math.max(0, 1 - credits) * refillMs));
+    if (scheduled || !pending.size || document.hidden || batches >= 2) return;
+    scheduled = true;
+    queueMicrotask(start);
   }
 
   function start() {
-    timer = undefined;
-    if (document.hidden) return;
-    refill();
+    scheduled = false;
+    if (document.hidden || batches >= 2) return;
+    const group = new Map();
+    let endpoint;
     for (const image of pending) {
-      if (!image.isConnected || !image.dataset.mediaSrc) {
+      const source = image.dataset.mediaSrc;
+      if (!image.isConnected || !source) {
         pending.delete(image);
         continue;
       }
-      const source = image.dataset.mediaSrc;
-      let entry = cache.get(source);
-      if (entry && entry.until <= performance.now()) {
-        bytes -= entry.blob.size;
-        cache.delete(source);
-        entry = undefined;
+      const match =
+        /^(\/accounts\/\d+)?\/media\/(avatar|custom_emoji)\/(-?\d+)$/.exec(
+          source,
+        );
+      if (!match) {
+        pending.delete(image);
+        visibility.unobserve(image);
+        continue;
       }
+      const path = `${match[1] || ""}/media/images/${match[2]}`;
       const active = loading.get(source);
-      if (!entry && !active && (credits < 1 || loading.size >= maxActive))
+      if (!active && ((endpoint && endpoint !== path) || group.size === 4))
         continue;
       pending.delete(image);
       visibility.unobserve(image);
-      image.loading = "eager";
       delete image.dataset.mediaSrc;
-      if (entry) {
-        cache.delete(source);
-        cache.set(source, entry);
-        show(image, entry.blob);
-      } else if (active) {
+      image.loading = "eager";
+      if (active) {
         active.add(image);
-      } else {
-        credits -= 1;
-        const images = new Set([image]);
-        loading.set(source, images);
-        void load(source, images, generation);
+        continue;
       }
+      endpoint = path;
+      loading.set(source, new Set([image]));
+      group.set(match[3], source);
+    }
+    if (group.size) {
+      batches++;
+      void load(endpoint, group, generation);
     }
     schedule();
   }
@@ -93,48 +71,72 @@
     image.src = url;
   }
 
-  async function load(source, images, version) {
-    try {
-      const response = await fetch(source, {
-        mode: "same-origin",
-        redirect: "error",
-        signal: AbortSignal.timeout(20_000),
-      });
-      if (
-        !response.ok ||
-        !response.headers.get("Content-Type")?.startsWith("image/")
-      )
-        throw new Error("Image unavailable");
-      const blob = await response.blob();
-      if (generation !== version) return;
-      if (blob.size <= limit) {
-        while (cache.size && (bytes + blob.size > limit || cache.size >= 256)) {
-          const oldest = cache.keys().next().value;
-          bytes -= cache.get(oldest).blob.size;
-          cache.delete(oldest);
-        }
-        const ttl = source.includes("/media/avatar/") ? 60_000 : 300_000;
-        cache.set(source, { blob, until: performance.now() + ttl });
-        bytes += blob.size;
+  function paint(source, blob) {
+    if (cache.has(source)) {
+      bytes -= cache.get(source).blob.size;
+      cache.delete(source);
+    }
+    if (blob.size <= limit) {
+      while (cache.size && (bytes + blob.size > limit || cache.size >= 256)) {
+        const oldest = cache.keys().next().value;
+        bytes -= cache.get(oldest).blob.size;
+        cache.delete(oldest);
       }
-      for (const image of images) show(image, blob);
+      const ttl = source.includes("/media/avatar/") ? 60_000 : 300_000;
+      cache.set(source, { blob, until: performance.now() + ttl });
+      bytes += blob.size;
+    }
+    for (const image of loading.get(source) || []) show(image, blob);
+  }
+
+  async function load(endpoint, group, version) {
+    const opts = {
+      mode: "same-origin",
+      redirect: "error",
+      signal: AbortSignal.timeout(20_000),
+    };
+    try {
+      const ids = [...group.keys()].sort();
+      const response = await fetch(`${endpoint}?ids=${ids.join(",")}`, opts);
+      if (!response.ok) throw new Error("Media unavailable");
+      const form = await response.formData();
+      for (const [id, source] of group) {
+        if (generation !== version) return;
+        let blob = form.get(id);
+        if (blob === "single") {
+          if (ids.length > 1) {
+            const single = await fetch(`${endpoint}?ids=${id}`, opts);
+            blob = single.ok ? (await single.formData()).get(id) : null;
+          }
+          if (blob === "single") {
+            const single = await fetch(source, opts);
+            blob = single.ok ? await single.blob() : null;
+          }
+        }
+        if (generation !== version) return;
+        if (blob instanceof Blob && blob.type.startsWith("image/"))
+          paint(source, blob);
+        else fail(source);
+        loading.delete(source);
+        group.delete(id);
+      }
     } catch {
-      for (const image of images)
-        if (image.isConnected) image.dispatchEvent(new Event("error"));
+      if (generation === version)
+        for (const source of group.values()) fail(source);
     } finally {
-      if (loading.get(source) === images) loading.delete(source);
+      if (generation === version)
+        for (const source of group.values()) loading.delete(source);
+      batches--;
       schedule();
     }
   }
 
+  function fail(source) {
+    for (const image of loading.get(source) || [])
+      if (image.isConnected) image.dispatchEvent(new Event("error"));
+  }
+
   window.addEventListener("pagehide", () => {
-    refill();
-    try {
-      sessionStorage.setItem(
-        budgetKey,
-        JSON.stringify({ credits, at: Date.now() }),
-      );
-    } catch {}
     generation++;
     bytes = 0;
     cache.clear();
