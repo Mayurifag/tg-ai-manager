@@ -1,12 +1,11 @@
 import { artwork, gridArtwork } from "./stickers-api.js";
 
-const GRID_BATCH_SIZE = 48;
+const GRID_BATCH_SIZE = 1000;
 const GRID_VIDEO_LOADS = 2;
 
 export function createStickerMedia(preview, art, animations) {
   const gridCache = new Map();
   const coverCache = new Map();
-  const covers = new Set();
   const coverRequests = new Map();
   const placeholders = new WeakMap();
   let stopGrid;
@@ -19,17 +18,11 @@ export function createStickerMedia(preview, art, animations) {
   const visibleVideos = new Set();
   const activeVideos = new Map();
 
-  const observer = new IntersectionObserver(
-    (entries) => {
-      for (const { target, isIntersecting } of entries) {
-        if (!target.dataset.art) continue;
-        if (isIntersecting && target.isConnected) covers.add(target);
-        else covers.delete(target);
-      }
-      pumpCovers();
-    },
-    { rootMargin: "160px" },
-  );
+  const observer = new IntersectionObserver((entries) => {
+    for (const { target, isIntersecting } of entries)
+      if (isIntersecting && target.dataset.art && target.isConnected)
+        loadVisibleCover(target);
+  });
 
   function imageAt(url) {
     const image = document.createElement("img");
@@ -81,27 +74,23 @@ export function createStickerMedia(preview, art, animations) {
     if (cache.size > limit) cache.delete(cache.keys().next().value);
   }
 
-  function pumpCovers() {
-    for (const target of covers) {
-      const ref = target.dataset.art;
-      if (target.isConnected && !target.closest("[hidden]")) {
-        const blob = cachedImage(coverCache, ref);
-        const active = coverRequests.get(ref);
-        if (blob) void showThumbnail(target, ref, blob);
-        else if (active) active.targets.add(target);
-        else {
-          if (coverRequests.size >= 2) continue;
-          const request = {
-            controller: new AbortController(),
-            targets: new Set([target]),
-          };
-          coverRequests.set(ref, request);
-          void loadCover(ref, request);
-        }
+  function loadVisibleCover(target) {
+    const ref = target.dataset.art;
+    if (target.isConnected && !target.closest("[hidden]")) {
+      const blob = cachedImage(coverCache, ref);
+      const active = coverRequests.get(ref);
+      if (blob) void showThumbnail(target, ref, blob);
+      else if (active) active.targets.add(target);
+      else {
+        const request = {
+          controller: new AbortController(),
+          targets: new Set([target]),
+        };
+        coverRequests.set(ref, request);
+        void loadCover(ref, request);
       }
-      observer.unobserve(target);
-      covers.delete(target);
     }
+    observer.unobserve(target);
   }
 
   async function loadCover(ref, { controller, targets }) {
@@ -117,7 +106,6 @@ export function createStickerMedia(preview, art, animations) {
     } finally {
       if (!signal.aborted) {
         coverRequests.delete(ref);
-        pumpCovers();
       }
     }
   }
@@ -128,14 +116,11 @@ export function createStickerMedia(preview, art, animations) {
       request.controller.abort();
       coverRequests.delete(ref);
     }
-    pumpCovers();
   }
 
   function invalidateCovers(keep) {
     for (const ref of coverCache.keys())
       if (!keep.has(ref)) coverCache.delete(ref);
-    for (const target of covers)
-      if (!keep.has(target.dataset.art)) covers.delete(target);
     retainCovers(keep);
   }
 
@@ -146,7 +131,6 @@ export function createStickerMedia(preview, art, animations) {
 
   function unwatchThumbnail(target) {
     observer.unobserve(target);
-    covers.delete(target);
     coverRequests.get(target.dataset.art)?.targets.delete(target);
     delete target.dataset.art;
   }
@@ -160,7 +144,6 @@ export function createStickerMedia(preview, art, animations) {
     const nearby = new Set();
     const controller = new AbortController();
     const { signal } = controller;
-    let loading = false;
     const observer = new IntersectionObserver(
       (entries) => {
         for (const { target, isIntersecting } of entries) {
@@ -169,7 +152,7 @@ export function createStickerMedia(preview, art, animations) {
         }
         void loadNearby();
       },
-      { rootMargin: "160px" },
+      { rootMargin: "0px" },
     );
     stopGrid = () => {
       controller.abort();
@@ -183,7 +166,7 @@ export function createStickerMedia(preview, art, animations) {
     }
 
     async function loadNearby() {
-      if (loading || signal.aborted) return;
+      if (signal.aborted) return;
       const batch = new Map();
       for (const target of nearby) {
         nearby.delete(target);
@@ -203,7 +186,7 @@ export function createStickerMedia(preview, art, animations) {
       }
       if (!batch.size) return;
 
-      loading = true;
+      if (nearby.size) queueMicrotask(loadNearby);
       function paint(ref, blob) {
         const targets = batch.get(ref);
         if (signal.aborted || !targets) return;
@@ -219,10 +202,8 @@ export function createStickerMedia(preview, art, animations) {
       } catch {
         // Keep any thumbnails that arrived before the stream failed.
       } finally {
-        loading = false;
         if (!signal.aborted) {
           for (const ref of batch.keys()) paint(ref, null);
-          void loadNearby();
         }
       }
     }

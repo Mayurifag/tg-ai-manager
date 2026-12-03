@@ -197,6 +197,11 @@ class StickerCatalog:
                 revision,
                 {pack_id: pack_id in installed_ids for pack_id in packs},
             )
+        return self.cached_summaries()
+
+    def cached_summaries(self):
+        if self._summaries is None:
+            return None
         return [
             self._summary(self._packs[pack_id][1], installed)
             for pack_id, installed in self._summaries[1].items()

@@ -116,6 +116,10 @@ class StickerWorkspace:
     async def summaries(self):
         return await self._read(self._catalog.summaries())
 
+    def cached_summaries(self):
+        self.check()
+        return self._catalog.cached_summaries()
+
     async def items(self, source):
         return await self._read(self._catalog.items(source))
 
@@ -123,6 +127,9 @@ class StickerWorkspace:
         return await self._read(self._catalog.preview(ref))
 
     async def artwork(self, source, doc_id, mode):
+        if doc_id is None:
+            async with self._media.grid_downloads:
+                return await self._read(self._media.artwork(source, doc_id, mode))
         return await self._read(self._media.artwork(source, doc_id, mode))
 
     def grid_artwork(self, entries):

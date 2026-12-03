@@ -139,8 +139,11 @@ async def media_unavailable(_error):
 
 @stickers_bp.get("/stickers")
 async def page():
-    workspace().prefetch()
-    return await render_template("stickers/workspace.html.j2")
+    service = workspace()
+    service.prefetch()
+    return await render_template(
+        "stickers/workspace.html.j2", pack_preview=service.cached_summaries()
+    )
 
 
 @stickers_bp.get("/api/stickers/packs")

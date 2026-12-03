@@ -31,10 +31,8 @@ if (combinedFeed && combinedStatus) {
   }
   Array.from(getChatList().children).forEach(remember);
 
-  function updateFragment(html) {
-    const fragment = document.createElement("template");
-    fragment.innerHTML = html;
-    const incoming = fragment.content.querySelector(".chat-list");
+  function updateFragment(fragment) {
+    const incoming = fragment.querySelector(".chat-list");
     const list = getChatList();
     const existing = new Map(
       Array.from(list.children, (card) => [cardKey(card), card]),
@@ -57,10 +55,23 @@ if (combinedFeed && combinedStatus) {
     for (const obsolete of existing.values()) obsolete.remove();
     for (const node of Array.from(combinedFeed.children))
       if (node !== list) node.remove();
-    while (fragment.content.firstElementChild !== incoming)
-      list.before(fragment.content.firstElementChild);
+    while (fragment.firstElementChild !== incoming)
+      list.before(fragment.firstElementChild);
     while (incoming.nextElementSibling)
       combinedFeed.append(incoming.nextElementSibling);
+  }
+
+  function parseFragment(html) {
+    const template = document.createElement("template");
+    template.innerHTML = html;
+    const list = template.content.querySelector(".chat-list");
+    if (!list) throw new Error("Invalid chat page");
+    if (list.dataset.imageAccounts !== getChatList().dataset.imageAccounts) {
+      pageActive = false;
+      location.reload();
+      return null;
+    }
+    return template.content;
   }
 
   function redirectToRemainingAccount(response) {
@@ -105,8 +116,8 @@ if (combinedFeed && combinedStatus) {
       if (redirectToRemainingAccount(response)) return;
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
 
-      const fragment = document.createElement("div");
-      fragment.innerHTML = await response.text();
+      const fragment = parseFragment(await response.text());
+      if (!fragment) return;
       const incomingList = fragment.querySelector(".chat-list");
       const incomingEnd = fragment.querySelector("#combined-feed-end");
       const chatList = getChatList();
@@ -168,12 +179,14 @@ if (combinedFeed && combinedStatus) {
         html !== lastFragment &&
         !combinedFeed.contains(document.activeElement)
       ) {
+        const fragment = parseFragment(html);
+        if (!fragment) return;
         const cards = getChatList()?.children || [];
         const anchor = Array.from(cards).find(
           (card) => card.getBoundingClientRect().bottom > 0,
         );
         const top = anchor?.getBoundingClientRect().top;
-        updateFragment(html);
+        updateFragment(fragment);
         lastFragment = html;
         if (anchor && window.scrollY > 0) {
           const replacement = Array.from(getChatList().children).find(

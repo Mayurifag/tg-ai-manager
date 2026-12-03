@@ -1,4 +1,5 @@
 import gzip
+import json
 import os
 import unittest
 from datetime import datetime, timezone
@@ -203,7 +204,7 @@ class AccountScope(unittest.IsolatedAsyncioTestCase):
     async def test_sidebar_profile(self):
         self.app.saved_account_labels = {1: self.user.username}
         self.adapter.stickers = SimpleNamespace(
-            check=lambda: None, prefetch=lambda: None
+            check=lambda: None, prefetch=lambda: None, cached_summaries=lambda: None
         )
         page = await self.client.get("/stickers")
         html = await page.get_data(as_text=True)
@@ -692,6 +693,34 @@ class AccountScope(unittest.IsolatedAsyncioTestCase):
         retired = await self.client.get(url, headers=headers)
         self.assertEqual(retired.status_code, 409)
         self.assertNotIn(b"photo", await retired.get_data())
+
+    async def test_combined_feed_image_scope_changes_with_account(self):
+        other = self.add_second_account()
+
+        async def scopes(path):
+            page = await self.client.get(path)
+            html = await page.get_data(as_text=True)
+            return json.loads(html.split("data-image-accounts='")[1].split("'")[0])
+
+        feed = await scopes("/accounts/all")
+        fragment_url = "/accounts/all?fragment=1"
+        self.assertEqual(await scopes(fragment_url), feed)
+        other.account_token = "replacement"
+        fresh = await scopes(fragment_url)
+        self.assertNotEqual(fresh["/accounts/2"], feed["/accounts/2"])
+        url = "/accounts/2/media/images/avatar?ids=42"
+        headers = {
+            "Accept": "application/x-ndjson",
+            "X-Image-Scope": feed["/accounts/2"],
+        }
+        self.assertEqual((await self.client.get(url, headers=headers)).status_code, 409)
+        other.get_chat_avatar.assert_not_called()
+        headers["X-Image-Scope"] = fresh["/accounts/2"]
+        response = await self.client.get(url, headers=headers)
+        self.assertEqual(
+            json.loads(await response.get_data()),
+            ["42", "image/jpeg", "c2Vjb25kLWF2YXRhcg=="],
+        )
 
     async def test_secondary_account_reconciles_its_autoread_rules(self):
         adapter = SimpleNamespace(

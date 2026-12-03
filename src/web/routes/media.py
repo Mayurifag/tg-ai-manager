@@ -1,4 +1,5 @@
 import asyncio
+from base64 import b64encode
 import re
 from urllib.parse import quote
 
@@ -10,6 +11,7 @@ from quart import (
     jsonify,
     redirect,
     request,
+    stream_with_context,
     url_for,
 )
 from telethon.tl.types import DocumentAttributeFilename
@@ -18,10 +20,10 @@ from werkzeug.utils import secure_filename
 
 from src.container import _get_tg_adapter, account_check, account_path
 from src.adapters.telegram.media import MediaBusy, MediaTooLarge
-from src.domain.errors import TelegramUnavailable
+from src.domain.errors import AccountChanged, TelegramUnavailable
 from src.requests import BadRequest, query_values, require_int
 
-from src.web.private_media import private_media
+from src.web.private_media import image_scope, private_media
 
 media_bp = Blueprint("media", __name__)
 
@@ -187,9 +189,23 @@ async def visible_images(kind: str):
         return jsonify(error=str(error)), 400
     adapter = _get_tg_adapter()
     check = account_check()
+    scope = request.headers.get("X-Image-Scope")
+    accept = request.headers.get("Accept")
+    if (
+        scope is not None or accept in {"image/*", "application/x-ndjson"}
+    ) and scope != image_scope(adapter):
+        raise AccountChanged()
     boundary = b"tg-visible-image-part"
+    slots = current_app.extensions.get("visible_image_slots")
+    if slots is None:
+        slots = current_app.extensions["visible_image_slots"] = asyncio.Semaphore(12)
 
     async def part(image_id: int):
+        async with slots:
+            check()
+            return await image_data(image_id)
+
+    async def image_data(image_id: int):
         if kind == "avatar":
             data = await adapter.get_chat_avatar(image_id)
             mime = "image/jpeg"
@@ -204,6 +220,53 @@ async def visible_images(kind: str):
             )
             mime = item.mime_type if data else None
         check()
+        return data, mime
+
+    if accept == "image/*" and len(ids) == 1:
+        data, mime = await part(ids[0])
+        if not data:
+            abort(404)
+        response = await private_media(data, mime)
+        response.vary.update(("Accept", "X-Image-Scope"))
+        return response
+    if accept == "application/x-ndjson":
+        dumps = current_app.json.dumps
+
+        async def line(image_id):
+            try:
+                data, mime = await part(image_id)
+                if not data:
+                    return [str(image_id), "missing"]
+                if len(data) > 72_000:
+                    return [str(image_id), "single"]
+                return [str(image_id), mime, b64encode(data).decode("ascii")]
+            except MediaBusy, TelegramUnavailable, TimeoutError:
+                return [str(image_id), "retry"]
+            except MediaTooLarge:
+                return [str(image_id), "missing"]
+
+        @stream_with_context
+        async def stream():
+            tasks = [asyncio.create_task(line(i)) for i in ids]
+            try:
+                for task in asyncio.as_completed(tasks):
+                    result = await task
+                    check()
+                    yield dumps(result) + "\n"
+            except AccountChanged:
+                return
+            finally:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+        response = current_app.response_class(stream(), mimetype="application/x-ndjson")
+        response.headers["X-Accel-Buffering"] = "no"
+        response.vary.add("Accept")
+        return response
+
+    async def image_part(image_id):
+        data, mime = await part(image_id)
         if not data:
             return b""
         field = f'Content-Disposition: form-data; name="{image_id}"'.encode()
@@ -221,7 +284,7 @@ async def visible_images(kind: str):
             + b"\r\n"
         )
 
-    tasks = [asyncio.create_task(part(i)) for i in ids]
+    tasks = [asyncio.create_task(image_part(i)) for i in ids]
     try:
         parts = await asyncio.gather(*tasks, return_exceptions=True)
     finally:
@@ -247,6 +310,7 @@ async def visible_images(kind: str):
         else await private_media(body, "multipart/form-data")
     )
     response.content_type = "multipart/form-data; boundary=" + boundary.decode()
+    response.vary.add("Accept")
     return response
 
 

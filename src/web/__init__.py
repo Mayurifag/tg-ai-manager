@@ -39,6 +39,7 @@ from src.web.account_runtime import (
 from src.web.routes import register_routes
 from src.web.routes.accounts import account_options
 from src.web.events import EventBroadcaster
+from src.web.private_media import image_scope
 
 logger = get_logger(__name__)
 TEMPLATE_EVENT_HISTORY_TIMEOUT = 2.0
@@ -377,14 +378,27 @@ def create_app() -> TypedQuart:
         finally:
             check()
         active = typed_app.tg_adapter
+        image_accounts = {
+            prefix: image_scope(scope.tg_adapter)
+            for _, _, prefix, scope in options
+            if scope.tg_adapter.is_connected()
+        }
+        prefix = account_prefix(typed_app.account_id)
+        if (
+            prefix not in image_accounts
+            and adapter is not None
+            and adapter.is_connected()
+        ):
+            image_accounts[prefix] = image_scope(adapter)
         return {
             "current_user": user,
             "account_token": None if combined else active.account_token,
             "profile_name": "" if combined else active.display_name,
             "profile_avatar_id": None if combined else active.profile_avatar_id,
-            "account_path_prefix": account_prefix(typed_app.account_id),
+            "account_path_prefix": prefix,
             "current_account_id": None if combined else typed_app.account_id,
             "account_options": options,
+            "image_accounts": image_accounts,
             "load_debug_events": load_debug_events,
         }
 

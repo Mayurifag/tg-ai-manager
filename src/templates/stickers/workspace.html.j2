@@ -63,6 +63,9 @@
 </div>
 {% endblock %}
 {% block scripts %}
+{% if pack_preview is not none %}
+<script id="st-pack-preview" type="application/json">{{ pack_preview | tojson }}</script>
+{% endif %}
 <script type="importmap">
     {"imports": {
         {% for name in ("api", "controls", "grid", "jobs", "media") %}

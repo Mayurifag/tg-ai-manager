@@ -22,6 +22,7 @@
         window.TG_CONFIG = {
             debug: {{ 'true' if current_user and current_user.debug_mode else 'false' }},
             account: {{ account_token | tojson }},
+            imageAccounts: {{ image_accounts | default({}) | tojson }},
             prefix: {{ account_path_prefix | tojson }}
         };
     </script>

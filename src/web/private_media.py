@@ -3,6 +3,10 @@ import hashlib
 from quart import make_response, request
 
 
+def image_scope(adapter):
+    return hashlib.sha256(adapter.account_token.encode()).hexdigest()[:32]
+
+
 async def private_media(data: bytes, mime: str):
     tag = hashlib.sha256(data).hexdigest()
     unchanged = request.if_none_match.contains_weak(tag)

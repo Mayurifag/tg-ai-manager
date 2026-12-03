@@ -4,7 +4,7 @@
     {% for prefix, label in unavailable %}<a href="{{ prefix }}/">{{ label }}</a>{% if not loop.last %}, {% endif %}{% endfor %}.
 </p>
 {% endif %}
-<div class="chat-list">
+<div class="chat-list" data-image-accounts='{{ image_accounts | tojson }}'>
     {% for chat, id, name, prefix, avatar_id in rows %}
     <div class="chat-card-wrapper" data-account-id="{{ id }}" data-chat-id="{{ chat.id }}">{{ cards.render_chat_card(chat, prefix=prefix, account_name=name, account_avatar_id=avatar_id) }}</div>
     {% endfor %}

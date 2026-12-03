@@ -657,7 +657,21 @@ async function openLinkedPack() {
     return;
   }
   if (!linkedSlug) return;
-  const data = await json(`pack/${encodeURIComponent(linkedSlug)}`);
+  const controller = (itemLoad = new AbortController());
+  let data;
+  try {
+    data = await json(
+      `pack/${encodeURIComponent(linkedSlug)}`,
+      undefined,
+      controller.signal,
+    );
+    if (controller.signal.aborted) return;
+  } catch (e) {
+    if (controller.signal.aborted) return;
+    throw e;
+  } finally {
+    if (itemLoad === controller) itemLoad = null;
+  }
   if (
     data?.pack?.id !== linkedSource ||
     !Array.isArray(data.items) ||
@@ -674,16 +688,34 @@ async function openLinkedPack() {
 }
 
 async function initialize() {
+  const preview = document.getElementById("st-pack-preview");
+  if (preview) {
+    packs = JSON.parse(preview.textContent);
+    preview.remove();
+    renderPacks();
+    if (linkedSource && pack(linkedSource)) {
+      void openSource(linkedSource);
+    }
+  }
   try {
     await refreshPacks();
     renderPacks();
   } catch (e) {
-    $("packs").textContent = "";
+    if (!preview) $("packs").textContent = "";
     error(e.message);
     return;
   }
   try {
-    await openLinkedPack();
+    if (source && !listView() && !results && !pack()) {
+      const wasLinked = source === linkedSource;
+      await openSource(null);
+      if (!wasLinked) return;
+    }
+    if (!source && !results && view === "installed") await openLinkedPack();
+    else if (items && !results) {
+      renderGridHeading();
+      grid.updateView(stickerMoveHandle());
+    }
   } catch (e) {
     error(e.message);
   }
