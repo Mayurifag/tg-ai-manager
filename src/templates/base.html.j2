@@ -15,9 +15,19 @@
                 document.documentElement.classList.add("sidebar-collapsed");
         } catch {}
     </script>
-    <link rel="icon" type="image/svg+xml" href="/static/favicon.svg?t={{ 'static/favicon.svg' | file_mtime }}">
-    <link rel="stylesheet" href="/static/css/base.css?t={{ 'static/css/base.css' | file_mtime }}">
+    <link rel="icon" type="image/svg+xml" href="/static/favicon.svg?t={{ 'static/favicon.svg' | asset_version }}">
+    <link rel="stylesheet" href="/static/css/base.css?t={{ 'static/css/base.css' | asset_version }}">
     {% block head_extra %}{% endblock %}
+    <script>
+        window.TG_CONFIG = {
+            debug: {{ 'true' if current_user and current_user.debug_mode else 'false' }},
+            account: {{ account_token | tojson }},
+            prefix: {{ account_path_prefix | tojson }}
+        };
+    </script>
+    <script defer src="/static/js/visible-media.js?t={{ 'static/js/visible-media.js' | asset_version }}"></script>
+    <script defer src="/static/js/base.js?t={{ 'static/js/base.js' | asset_version }}"></script>
+    {% block scripts %}{% endblock %}
 </head>
 
 <body class="{% if current_user and current_user.debug_mode %}debug-layout{% endif %}{% if brief_enabled %} brief-layout{% endif %}">
@@ -149,16 +159,6 @@
         <img id="lightbox-img" alt="Full View" onclick="event.stopPropagation()">
     </dialog>
 
-    <script>
-        window.TG_CONFIG = {
-            debug: {{ 'true' if current_user and current_user.debug_mode else 'false' }},
-            account: {{ account_token | tojson }},
-            prefix: {{ account_path_prefix | tojson }}
-        };
-    </script>
-    <script src="/static/js/visible-media.js?t={{ 'static/js/visible-media.js' | file_mtime }}"></script>
-    <script src="/static/js/base.js?t={{ 'static/js/base.js' | file_mtime }}"></script>
-    {% block scripts %}{% endblock %}
 </body>
 
 </html>

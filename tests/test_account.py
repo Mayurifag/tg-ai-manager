@@ -1,3 +1,4 @@
+import gzip
 import os
 import unittest
 from datetime import datetime, timezone
@@ -284,11 +285,36 @@ class AccountScope(unittest.IsolatedAsyncioTestCase):
     async def test_asset_version_updates_without_recompiling_template(self):
         with patch("src.web.os.path.getmtime", return_value=100) as mtime:
             template = self.app.jinja_env.from_string(
-                '{{ "static/js/stickers.js" | file_mtime }}'
+                '{{ "static/js/stickers.js" | asset_version }}'
             )
             self.assertEqual(await template.render_async(), "100")
             mtime.return_value = 200
             self.assertEqual(await template.render_async(), "200")
+
+    async def test_versioned_static_negotiates_encoding_without_caching_a_stale_url(
+        self,
+    ):
+        directory = Path(self.enterContext(TemporaryDirectory()))
+        self.app.static_folder = str(directory)
+        self.app.asset_versions["page.js"] = "current"
+        data = b"let ready = true;"
+        (directory / "page.js").write_bytes(data)
+        (directory / "page.js.gz").write_bytes(gzip.compress(data))
+        compressed = await self.client.get(
+            "/static/page.js?t=current", headers={"Accept-Encoding": "gzip"}
+        )
+        self.assertEqual(gzip.decompress(await compressed.get_data()), data)
+        self.assertEqual(compressed.headers["Content-Encoding"], "gzip")
+        self.assertIn("Accept-Encoding", compressed.vary)
+        self.assertTrue(compressed.cache_control.immutable)
+        plain = await self.client.get(
+            "/static/page.js?t=old", headers={"Accept-Encoding": "gzip;q=0"}
+        )
+        self.assertEqual(await plain.get_data(), data)
+        self.assertNotIn("Content-Encoding", plain.headers)
+        self.assertNotEqual(compressed.headers["ETag"], plain.headers["ETag"])
+        self.assertEqual(plain.cache_control.max_age, 0)
+        self.assertFalse(plain.cache_control.immutable)
 
     async def test_rule_import_requires_explicit_confirmation(self):
         with patch("src.web.routes.settings.import_rules_from_remote") as importer:

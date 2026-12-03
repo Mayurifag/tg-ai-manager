@@ -1,8 +1,8 @@
 {% extends "base.html.j2" %}
 {% block title %}All accounts - Telegram Manager{% endblock %}
 {% block head_extra %}
-<link rel="stylesheet" href="/static/css/chat_list.css?t={{ 'static/css/chat_list.css' | file_mtime }}">
-<link rel="stylesheet" href="/static/css/index_styles.css?t={{ 'static/css/index_styles.css' | file_mtime }}">
+<link rel="stylesheet" href="/static/css/chat_list.css?t={{ 'static/css/chat_list.css' | asset_version }}">
+<link rel="stylesheet" href="/static/css/index_styles.css?t={{ 'static/css/index_styles.css' | asset_version }}">
 {% endblock %}
 {% block content %}
 <header class="page-heading">
@@ -16,5 +16,5 @@
 <button id="combined-feed-retry" type="button" hidden>Retry</button>
 {% endblock %}
 {% block scripts %}
-<script src="/static/js/combined.js?t={{ 'static/js/combined.js' | file_mtime }}"></script>
+<script defer src="/static/js/combined.js?t={{ 'static/js/combined.js' | asset_version }}"></script>
 {% endblock %}

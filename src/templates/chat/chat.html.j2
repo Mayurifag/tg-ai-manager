@@ -9,9 +9,9 @@ Messages
 {% endblock %}
 
 {% block head_extra %}
-<link rel="stylesheet" href="/static/css/chat_styles.css?t={{ 'static/css/chat_styles.css' | file_mtime }}">
-<link rel="stylesheet" href="/static/css/post.css?t={{ 'static/css/post.css' | file_mtime }}">
-{% if brief_enabled %}<link rel="stylesheet" href="/static/css/brief.css?t={{ 'static/css/brief.css' | file_mtime }}">{% endif %}
+<link rel="stylesheet" href="/static/css/chat_styles.css?t={{ 'static/css/chat_styles.css' | asset_version }}">
+<link rel="stylesheet" href="/static/css/post.css?t={{ 'static/css/post.css' | asset_version }}">
+{% if brief_enabled %}<link rel="stylesheet" href="/static/css/brief.css?t={{ 'static/css/brief.css' | asset_version }}">{% endif %}
 {% endblock %}
 
 {% block sidebar_back %}
@@ -187,7 +187,7 @@ Messages
         isChannel: {{ 'true' if chat.type.value == 'channel' else 'false' }}
     };
 </script>
-<script src="/static/js/chat.js?t={{ 'static/js/chat.js' | file_mtime }}"></script>
-<script type="module" src="/static/js/chat-sticker-pack.js?t={{ 'static/js/chat-sticker-pack.js' | file_mtime }}"></script>
-{% if brief_enabled %}<script src="/static/js/brief.js?t={{ 'static/js/brief.js' | file_mtime }}"></script>{% endif %}
+<script defer src="/static/js/chat.js?t={{ 'static/js/chat.js' | asset_version }}"></script>
+<script type="module" src="/static/js/chat-sticker-pack.js?t={{ 'static/js/chat-sticker-pack.js' | asset_version }}"></script>
+{% if brief_enabled %}<script defer src="/static/js/brief.js?t={{ 'static/js/brief.js' | asset_version }}"></script>{% endif %}
 {% endblock %}

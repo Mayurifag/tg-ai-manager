@@ -10,8 +10,8 @@ Forum Topics
 {% endblock %}
 
 {% block head_extra %}
-<link rel="stylesheet" href="/static/css/chat_list.css?t={{ 'static/css/chat_list.css' | file_mtime }}">
-<link rel="stylesheet" href="/static/css/forum_styles.css?t={{ 'static/css/forum_styles.css' | file_mtime }}">
+<link rel="stylesheet" href="/static/css/chat_list.css?t={{ 'static/css/chat_list.css' | asset_version }}">
+<link rel="stylesheet" href="/static/css/forum_styles.css?t={{ 'static/css/forum_styles.css' | asset_version }}">
 {% endblock %}
 
 {% block sidebar_back %}
@@ -73,5 +73,5 @@ Forum Topics
 <script>
     window.TG_FORUM = { chatId: {{ (chat.id if chat else parent_id) | string | tojson }} };
 </script>
-<script src="/static/js/forum.js?t={{ 'static/js/forum.js' | file_mtime }}"></script>
+<script defer src="/static/js/forum.js?t={{ 'static/js/forum.js' | asset_version }}"></script>
 {% endblock %}

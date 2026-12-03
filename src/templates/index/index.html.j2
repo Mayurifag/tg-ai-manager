@@ -1,7 +1,7 @@
 {% extends "base.html.j2" %}
 {% block head_extra %}
-<link rel="stylesheet" href="/static/css/chat_list.css?t={{ 'static/css/chat_list.css' | file_mtime }}">
-<link rel="stylesheet" href="/static/css/index_styles.css?t={{ 'static/css/index_styles.css' | file_mtime }}">
+<link rel="stylesheet" href="/static/css/chat_list.css?t={{ 'static/css/chat_list.css' | asset_version }}">
+<link rel="stylesheet" href="/static/css/index_styles.css?t={{ 'static/css/index_styles.css' | asset_version }}">
 {% endblock %}
 
 {% block sidebar_back %}
@@ -24,5 +24,5 @@
 {% endblock %}
 
 {% block scripts %}
-<script src="/static/js/index.js?t={{ 'static/js/index.js' | file_mtime }}"></script>
+<script defer src="/static/js/index.js?t={{ 'static/js/index.js' | asset_version }}"></script>
 {% endblock %}

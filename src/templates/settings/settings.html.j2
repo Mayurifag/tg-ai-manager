@@ -3,7 +3,7 @@
 {% block title %}Settings{% endblock %}
 
 {% block head_extra %}
-<link rel="stylesheet" href="/static/css/settings.css?t={{ 'static/css/settings.css' | file_mtime }}">
+<link rel="stylesheet" href="/static/css/settings.css?t={{ 'static/css/settings.css' | asset_version }}">
 {% endblock %}
 
 {% block sidebar_back %}
@@ -209,5 +209,5 @@
 {% endblock %}
 
 {% block scripts %}
-<script src="/static/js/settings.js?t={{ 'static/js/settings.js' | file_mtime }}"></script>
+<script defer src="/static/js/settings.js?t={{ 'static/js/settings.js' | asset_version }}"></script>
 {% endblock %}

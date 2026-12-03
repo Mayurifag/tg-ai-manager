@@ -39,8 +39,10 @@ COPY --from=valkey_source /usr/local/bin/valkey-cli /usr/local/bin/
 RUN mkdir -p /app_data/valkey && \
     mkdir -p /var/log/supervisor
 
-COPY src ./src
 COPY static ./static
+RUN find static -type f \( -name '*.js' -o -name '*.css' -o -name '*.svg' \) -exec sha256sum {} + > static-assets.sha256 \
+    && find static -type f \( -name '*.js' -o -name '*.css' -o -name '*.svg' \) -exec gzip -9nk {} \;
+COPY src ./src
 COPY migrations ./migrations
 COPY alembic.ini .
 COPY docker/supervisord.conf /etc/supervisor/conf.d/supervisord.conf

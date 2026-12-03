@@ -1,5 +1,6 @@
-from quart import Quart
+from quart import Quart, request, send_from_directory
 import asyncio
+import mimetypes
 
 from src.adapters.telegram.client import TelethonAdapter
 from src.adapters.valkey_repo import ValkeyActionRepository, ValkeyEventRepository
@@ -18,6 +19,26 @@ from src.web.events import EventBroadcaster
 class TypedQuart(Quart):
     json_provider_class = ValidatedJSONProvider
     request_class = ValidatedRequest
+    asset_versions: dict[str, str]
+
+    async def send_static_file(self, filename: str):
+        version = self.asset_versions.get(filename)
+        if version is None:
+            return await super().send_static_file(filename)
+        compressed = request.accept_encodings.best_match(["gzip", "identity"]) == "gzip"
+        immutable = request.args.get("t") == version
+        response = await send_from_directory(
+            self.static_folder,
+            filename + ".gz" if compressed else filename,
+            mimetype=mimetypes.guess_type(filename)[0],
+            cache_timeout=31536000 if immutable else 0,
+        )
+        response.vary.add("Accept-Encoding")
+        if immutable:
+            response.cache_control.immutable = True
+        if compressed:
+            response.headers["Content-Encoding"] = "gzip"
+        return response
 
     async def startup(self) -> None:
         owner = asyncio.current_task()

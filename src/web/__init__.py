@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import sys
+from pathlib import Path
 from contextlib import AsyncExitStack
 
 # Alembic Imports
@@ -96,6 +97,12 @@ def create_app() -> TypedQuart:
     root_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../"))
 
     app = TypedQuart(__name__, root_path=root_path, template_folder="src/templates")
+    manifest = Path(root_path, "static-assets.sha256")
+    app.asset_versions = {}
+    if manifest.is_file():
+        for line in manifest.read_text().splitlines():
+            digest, path = line.split(maxsplit=1)
+            app.asset_versions[path.removeprefix("static/")] = digest
     configure_web_logger(app.logger)
     app.account_id = 1
     app.accounts = {}
@@ -120,9 +127,11 @@ def create_app() -> TypedQuart:
         enabled_extensions=("html", "htm", "xml", "xhtml", "svg", "html.j2")
     )
 
-    @app.template_filter("file_mtime")
+    @app.template_filter("asset_version")
     @pass_context
-    def file_mtime(_context, path: str) -> int:
+    def asset_version(_context, path: str) -> int | str:
+        if version := app.asset_versions.get(path.removeprefix("static/")):
+            return version
         try:
             return int(os.path.getmtime(os.path.join(app.root_path, path)))
         except OSError:

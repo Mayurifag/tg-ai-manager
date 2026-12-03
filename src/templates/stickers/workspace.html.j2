@@ -1,7 +1,7 @@
 {% extends "base.html.j2" %}
 {% block title %}Stickers · Telegram Manager{% endblock %}
 {% block head_extra %}
-<link rel="stylesheet" href="/static/css/stickers.css?t={{ 'static/css/stickers.css' | file_mtime }}">
+<link rel="stylesheet" href="/static/css/stickers.css?t={{ 'static/css/stickers.css' | asset_version }}">
 {% endblock %}
 {% block sidebar_back %}<a class="back-link" href="{{ account_path_prefix }}/">← Chats</a>{% endblock %}
 {% block content %}
@@ -67,9 +67,9 @@
     {"imports": {
         {% for name in ("api", "controls", "grid", "jobs", "media") %}
         {% set path = "static/js/stickers-" ~ name ~ ".js" %}
-        {{ ("/" ~ path) | tojson }}: {{ ("/" ~ path ~ "?t=" ~ (path | file_mtime)) | tojson }}{% if not loop.last %},{% endif %}
+        {{ ("/" ~ path) | tojson }}: {{ ("/" ~ path ~ "?t=" ~ (path | asset_version)) | tojson }}{% if not loop.last %},{% endif %}
         {% endfor %}
     }}
 </script>
-<script type="module" src="/static/js/stickers.js?t={{ 'static/js/stickers.js' | file_mtime }}"></script>
+<script type="module" src="/static/js/stickers.js?t={{ 'static/js/stickers.js' | asset_version }}"></script>
 {% endblock %}
