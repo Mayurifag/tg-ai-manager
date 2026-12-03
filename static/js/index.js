@@ -17,7 +17,7 @@ let listGeneration = 0;
 let refreshingList = false;
 let loadingChats = false;
 let listRefreshTimer = null;
-let listRefreshPending = false;
+let listRefreshPending = chatList.hasAttribute("data-stale");
 let listRetryDelay = LIST_RETRY_INTERVAL;
 let listRetryAt = 0;
 let listPageActive = true;
@@ -114,7 +114,8 @@ async function loadMoreChats() {
 
 window.addEventListener("scroll", loadMoreChats, { passive: true });
 window.addEventListener("resize", loadMoreChats);
-void loadMoreChats();
+if (listRefreshPending) void reconcileChatList();
+else void loadMoreChats();
 
 function updateChatListCursor(page) {
   chatListEnd.dataset.snapshot = page.snapshot;

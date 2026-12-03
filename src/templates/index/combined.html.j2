@@ -9,10 +9,11 @@
     <div><h1>All accounts</h1><p>Unread first, then most recent activity</p></div>
     <a class="back-link" href="/accounts/all?refresh=1">Refresh feed</a>
 </header>
-<div id="combined-feed"{% if page_number == 1 %} data-live{% endif %}>
+<div id="combined-feed"{% if page_number == 1 %} data-live{% endif %}{% if stale %} data-stale{% endif %}>
 {% include "index/combined_chats.html.j2" %}
 </div>
-<div id="combined-feed-status" class="chat-list-status" role="status" aria-live="polite"></div>
+<div id="combined-feed-status" class="chat-list-status" role="status" aria-live="polite">{% if stale %}Updating chats…{% endif %}</div>
+<button id="combined-feed-retry" type="button" hidden>Retry</button>
 {% endblock %}
 {% block scripts %}
 <script src="/static/js/combined.js?t={{ 'static/js/combined.js' | file_mtime }}"></script>

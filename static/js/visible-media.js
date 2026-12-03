@@ -112,9 +112,25 @@
 
   const visibility = new IntersectionObserver((entries) => {
     for (const { target, isIntersecting } of entries) {
-      if (isIntersecting && target.isConnected && target.dataset.mediaSrc)
-        pending.add(target);
-      else pending.delete(target);
+      const source = target.dataset.mediaSrc;
+      if (!isIntersecting || !target.isConnected || !source) {
+        pending.delete(target);
+        continue;
+      }
+      const entry = cache.get(source);
+      const active = loading.get(source);
+      if ((entry && entry.until > performance.now()) || active) {
+        pending.delete(target);
+        visibility.unobserve(target);
+        delete target.dataset.mediaSrc;
+        target.loading = "eager";
+        if (active) active.add(target);
+        else {
+          cache.delete(source);
+          cache.set(source, entry);
+          show(target, entry.blob);
+        }
+      } else pending.add(target);
     }
     schedule();
   });

@@ -21,7 +21,7 @@
             {% endif %}
         </div>
         {% elif chat.image_url %}
-        <img data-media-src="{{ prefix }}{{ chat.image_url }}" class="avatar" alt="" loading="lazy">
+        <span class="avatar chat-photo" aria-hidden="true">{{ chat.name[0] | upper }}<img data-media-src="{{ prefix }}{{ chat.image_url }}" alt="" loading="lazy"></span>
         {% else %}
         <div class="avatar">{{ chat.name[0] | upper }}</div>
         {% endif %}

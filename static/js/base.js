@@ -21,7 +21,12 @@ if (sidebarToggle) {
     const collapsed = sidebar.toggle("sidebar-collapsed");
     updateSidebarToggle();
     try {
-      localStorage.setItem("tg-sidebar-collapsed", String(collapsed));
+      localStorage.setItem(
+        matchMedia("(max-width: 800px)").matches
+          ? "tg-mobile-nav-collapsed"
+          : "tg-sidebar-collapsed",
+        String(collapsed),
+      );
     } catch {}
   });
   updateSidebarToggle();
@@ -46,7 +51,9 @@ window.renderCustomEmojis = function (container) {
     image.alt = element.textContent;
     image.loading = "lazy";
     image.decoding = "async";
-    image.dataset.mediaSrc = window.TG.accountPath(`/media/custom_emoji/${documentId}`);
+    image.dataset.mediaSrc = window.TG.accountPath(
+      `/media/custom_emoji/${documentId}`,
+    );
     element.replaceWith(image);
   }
 };
@@ -95,15 +102,45 @@ document.addEventListener(
       image.replaceWith(image.alt);
     else if (
       image instanceof HTMLImageElement &&
-      image.closest(".sidebar-avatar")
+      image.closest(".sidebar-avatar, .chat-photo")
     )
       image.remove();
   },
   true,
 );
 
-document.getElementById("twemoji-script").addEventListener("load", () => {
-  if (document.readyState !== "loading") window.parseAppleEmojis(document.body);
+if (!/^(Mac|iPhone|iPad|iPod)/.test(navigator.platform)) {
+  const script = document.createElement("script");
+  script.src =
+    "https://cdn.jsdelivr.net/npm/@twemoji/api@17.0.3/dist/twemoji.min.js";
+  script.integrity =
+    "sha384-Y5xukbGJwykbHHkTbLJykYLcBPFxrwipTbEh0puxhkz9CZ90raTPGe2Ks4vCxsYU";
+  script.crossOrigin = "anonymous";
+  script.referrerPolicy = "no-referrer";
+  script.onload = () => {
+    if (document.readyState !== "loading")
+      window.parseAppleEmojis(document.body);
+  };
+  document.head.append(script);
+}
+
+const clockOptions = { hour: "2-digit", minute: "2-digit", hour12: false };
+const shortClock = new Intl.DateTimeFormat(undefined, clockOptions);
+const longClock = new Intl.DateTimeFormat(undefined, {
+  ...clockOptions,
+  year: "numeric",
+  month: "short",
+  day: "numeric",
+  second: "2-digit",
+});
+const tooltipClock = new Intl.DateTimeFormat(undefined, {
+  year: "numeric",
+  month: "numeric",
+  day: "numeric",
+  hour: "numeric",
+  minute: "numeric",
+  second: "numeric",
+  timeZoneName: "short",
 });
 
 window.renderLocalTimes = function (context) {
@@ -114,21 +151,11 @@ window.renderLocalTimes = function (context) {
     const iso = el.getAttribute("data-timestamp");
     if (iso) {
       const date = new Date(iso);
-      const options = {
-        hour: "2-digit",
-        minute: "2-digit",
-        hour12: false,
-      };
+      if (!Number.isFinite(date.getTime())) return;
       el.textContent = el.classList.contains("local-date-time")
-        ? date.toLocaleString([], {
-            ...options,
-            year: "numeric",
-            month: "short",
-            day: "numeric",
-            second: "2-digit",
-          })
-        : date.toLocaleTimeString([], options);
-      el.title = date.toLocaleString([], { timeZoneName: "short" });
+        ? longClock.format(date)
+        : shortClock.format(date);
+      el.title = tooltipClock.format(date);
     }
   });
 };

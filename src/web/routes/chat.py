@@ -62,6 +62,7 @@ async def _chat_list_page(
             refresh=refresh,
             limit=limit,
             prefetch=prefetch,
+            navigation=not fragment,
             check_current=check,
         )
     except ChatSnapshotExpired:

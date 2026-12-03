@@ -555,5 +555,13 @@ if (resetBtn) {
 }
 
 document.addEventListener("DOMContentLoaded", () => {
-  loadRules();
+  const observer = new IntersectionObserver(
+    (entries) => {
+      if (!entries.some((entry) => entry.isIntersecting)) return;
+      observer.disconnect();
+      void loadRules();
+    },
+    { rootMargin: "320px" },
+  );
+  observer.observe(rulesStatus);
 });

@@ -12,7 +12,7 @@ from telethon.errors import FloodWaitError
 from src.adapters.telegram import TelethonAdapter
 from src.application.interactors import CHAT_PAGE_SIZE, ChatInteractor
 from src.config import get_settings
-from src.domain.models import Chat, ChatType
+from src.domain.models import Chat, ChatType, SystemEvent
 from src.rules.models import Rule
 from src.rules.service import RuleService
 from src.users.models import User
@@ -471,6 +471,29 @@ class AccountScope(unittest.IsolatedAsyncioTestCase):
         del self.app.saved_account_labels[1]
         page = await self.client.get("/")
         self.assertEqual(page.location, "/accounts/all")
+
+    async def test_navigation_shows_recent_rows_while_fragment_fetches_current_rows(
+        self,
+    ):
+        self.add_second_account()
+        await self.client.get("/")
+        await self.app.chat_interactor.handle_event(
+            SystemEvent("message", "Fixture update", "Fixture", chat_id=42)
+        )
+        self.adapter.get_chats.return_value = [
+            Chat(43, "Updated row", 1, ChatType.USER)
+        ]
+        for path in ("/", "/accounts/all"):
+            page = await self.client.get(path)
+            html = await page.get_data(as_text=True)
+            self.assertIn("Newer read", html)
+            self.assertIn("data-stale", html)
+        self.assertEqual(self.adapter.get_chats.await_count, 1)
+        fresh = await self.client.get("/api/chats?prefetch=0")
+        self.assertIn("Updated row", (await fresh.get_json())["html"])
+        self.assertNotIn(
+            "data-stale", await (await self.client.get("/")).get_data(as_text=True)
+        )
 
     async def test_combined_feed_marks_the_next_page_without_pagination_links(self):
         other = self.add_second_account()

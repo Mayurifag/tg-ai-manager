@@ -763,6 +763,15 @@ button.setting-option {
   .sidebar-collapsed .sidebar-link {
     width: 38px;
   }
+  .sidebar-collapsed .account-nav {
+    flex-basis: auto;
+    border: 0;
+    margin: 0;
+    padding: 0;
+  }
+  .sidebar-collapsed .sidebar-nav {
+    align-items: center;
+  }
   .main-content,
   .debug-layout .main-content {
     margin: 0;

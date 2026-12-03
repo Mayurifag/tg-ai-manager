@@ -180,6 +180,7 @@ class MediaManager:
         self._cache_counts = Counter()
         self._cache_report_at = time.monotonic() + 60
         self._background_downloads = set()
+        self._unused_prefetch = set()
         self._messages: OrderedDict[tuple[int, int], tuple[float, Any]] = OrderedDict()
         self._message_generations: OrderedDict[int, int] = OrderedDict()
         self._message_generation_epoch = 0
@@ -215,9 +216,16 @@ class MediaManager:
         if previous and previous[1].data is not None:
             self._cache_size -= len(previous[1].data)
         while self._cache and self._cache_size + len(item.data) > self._limit:
-            _, old = self._cache.popitem(last=False)
+            old_key, old = self._cache.popitem(last=False)
+            if old_key in self._unused_prefetch:
+                self._unused_prefetch.remove(old_key)
+                self._count("unused_prefetch_evicted")
             self._cache_size -= len(old[1].data or b"")
         self._cache[key] = (time.monotonic(), item)
+        if media_prefetch.get():
+            self._unused_prefetch.add(key)
+        else:
+            self._unused_prefetch.discard(key)
         self._cache_size += len(item.data)
 
     def _count(self, outcome: str) -> None:
@@ -237,6 +245,9 @@ class MediaManager:
         cached = self._get(cache_key)
         if cached is not None:
             self._count("prefetch_hit" if media_prefetch.get() else "foreground_hit")
+            if not media_prefetch.get() and cache_key in self._unused_prefetch:
+                self._unused_prefetch.remove(cache_key)
+                self._count("prefetch_first_use")
             return cached
         task = self._downloads.get(key)
         if task is None:
@@ -273,9 +284,13 @@ class MediaManager:
         elif not media_prefetch.get() and task in self._background_downloads:
             self._count("foreground_joined_prefetch")
         item = await asyncio.shield(task)
+        if not media_prefetch.get() and cache_key in self._unused_prefetch:
+            self._unused_prefetch.remove(cache_key)
+            self._count("prefetch_first_use")
         return None if self._closed else item
 
     def _invalidate(self, key: tuple) -> None:
+        self._unused_prefetch.discard(key)
         item = self._cache.pop(key, None)
         if item and item[1].data is not None:
             self._cache_size -= len(item[1].data)
@@ -780,6 +795,7 @@ class MediaManager:
         finally:
             self._downloads.clear()
             self._cache.clear()
+            self._unused_prefetch.clear()
             self._messages.clear()
             self._message_generations.clear()
             self._message_generation_epoch += 1

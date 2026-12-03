@@ -8,6 +8,10 @@ if (combinedFeed && combinedStatus) {
   let loadedPage = 1;
   let pageActive = true;
   let lastFragment;
+  const retry = document.getElementById("combined-feed-retry");
+  let retryPage = false;
+  retry.onclick = () =>
+    retryPage ? loadMoreChats(true) : refreshCombinedFeed();
 
   function getFeedEnd() {
     return combinedFeed.querySelector("#combined-feed-end");
@@ -28,7 +32,7 @@ if (combinedFeed && combinedStatus) {
     return true;
   }
 
-  async function loadMoreChats() {
+  async function loadMoreChats(force = false) {
     const end = getFeedEnd();
     if (
       loadingMore ||
@@ -37,7 +41,8 @@ if (combinedFeed && combinedStatus) {
       document.hidden ||
       !end ||
       end.hidden ||
-      end.getBoundingClientRect().top > window.innerHeight + 300
+      (force !== true &&
+        end.getBoundingClientRect().top > window.innerHeight + 300)
     )
       return;
 
@@ -84,13 +89,15 @@ if (combinedFeed && combinedStatus) {
       end.dataset.nextPage = incomingEnd.dataset.nextPage;
       end.hidden = incomingEnd.hidden;
       loadedPage = nextPage;
+      retry.hidden = true;
       lastFragment = undefined;
       combinedStatus.textContent = "";
       continueLoading = !end.hidden;
     } catch (error) {
       console.error("Could not load more chats:", error);
-      combinedStatus.textContent =
-        "Could not load more chats. Scroll to retry.";
+      combinedStatus.textContent = "Could not load more chats.";
+      retryPage = true;
+      retry.hidden = false;
     } finally {
       loadingMore = false;
       if (continueLoading) void loadMoreChats();
@@ -116,7 +123,7 @@ if (combinedFeed && combinedStatus) {
         },
       );
       if (redirectToRemainingAccount(response)) return;
-      if (!response.ok) return;
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const html = await response.text();
       if (
         html !== lastFragment &&
@@ -139,7 +146,15 @@ if (combinedFeed && combinedStatus) {
         }
         combinedStatus.textContent = "";
       }
+      if (!retryPage || retry.hidden) {
+        combinedStatus.textContent = "";
+        retry.hidden = true;
+      }
     } catch {
+      combinedStatus.textContent =
+        "Could not refresh. Showing the last update.";
+      retryPage = false;
+      retry.hidden = false;
       return;
     } finally {
       refreshing = false;
@@ -160,7 +175,8 @@ if (combinedFeed && combinedStatus) {
     if (!document.hidden) void loadMoreChats();
   });
 
-  void loadMoreChats();
+  if (combinedFeed.hasAttribute("data-stale")) void refreshCombinedFeed();
+  else void loadMoreChats();
   if (combinedFeed.hasAttribute("data-live"))
     setInterval(refreshCombinedFeed, 30_000);
 }

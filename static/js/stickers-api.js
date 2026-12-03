@@ -61,6 +61,7 @@ export async function gridArtwork(refs, signal, onImage) {
 export async function poll(id, onUpdate) {
   let last;
   let backoff = 500;
+  let idleDelay = 350;
   const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   for (;;) {
     let state;
@@ -80,9 +81,12 @@ export async function poll(id, onUpdate) {
     }
     backoff = 500;
     const snapshot = JSON.stringify(state);
-    if (snapshot !== last) onUpdate(state);
+    if (snapshot !== last) {
+      onUpdate(state);
+      idleDelay = 350;
+    } else idleDelay = Math.min(idleDelay * 2, 2000);
     last = snapshot;
     if (state.state !== "running") return state;
-    await pause(350);
+    await pause(idleDelay);
   }
 }

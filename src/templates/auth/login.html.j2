@@ -8,7 +8,7 @@
     <title>{{ 'Reconnect account' if current_user and current_user.session_string else 'Connect account' }} - Telegram Manager</title>
     <link rel="stylesheet" href="/static/css/base.css?t={{ 'static/css/base.css' | file_mtime }}">
     <link rel="stylesheet" href="/static/css/login.css?t={{ 'static/css/login.css' | file_mtime }}">
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js" integrity="sha512-CNgIRecGo7nphbeZ04Sc13ka07paqdeTu0WR1IM4kNcpmBAUSHSQX0FslNhTDadL4O5SAGapGt4FodqL8My0mA==" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
+    <script defer src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js" integrity="sha512-CNgIRecGo7nphbeZ04Sc13ka07paqdeTu0WR1IM4kNcpmBAUSHSQX0FslNhTDadL4O5SAGapGt4FodqL8My0mA==" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
 </head>
 
 <body class="login-page" data-account="{{ account_token }}" data-prefix="{{ account_path_prefix }}">
@@ -55,7 +55,7 @@
     </section>
     </main>
 
-    <script src="/static/js/login.js?t={{ 'static/js/login.js' | file_mtime }}"></script>
+    <script defer src="/static/js/login.js?t={{ 'static/js/login.js' | file_mtime }}"></script>
 </body>
 
 </html>

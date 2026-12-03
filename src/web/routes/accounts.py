@@ -86,7 +86,10 @@ async def feed():
         ),
     )
 
+    stale = False
+
     async def load(option):
+        nonlocal stale
         _, _, _, account = option
         adapter = account.tg_adapter
 
@@ -96,6 +99,11 @@ async def feed():
 
         try:
             check()
+            if fragment == "0" and refresh == "0" and raw_page == "1":
+                preview = account.chat_interactor.navigation_preview()
+                if preview is not None:
+                    stale = True
+                    return adapter, preview
             async with asyncio.timeout(8):
                 rows = await account.chat_interactor.get_chat_list(
                     refresh=refresh == "1", check_current=check
@@ -147,6 +155,7 @@ async def feed():
         first_page=offset == 0,
         has_next=end < len(items),
         available=bool(items),
+        stale=stale,
     )
     logger.info(
         "feed_render",

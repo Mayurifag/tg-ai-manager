@@ -579,6 +579,16 @@ const composerCancel = document.getElementById("composer-cancel");
 let replyTarget = null;
 let replyButton = null;
 let sendPending = false;
+let refreshAfterDraft = false;
+
+function refreshChatWhenReady() {
+  if (sendPending || composerText?.value.length) {
+    refreshAfterDraft = true;
+    document.getElementById("composer-refresh").hidden = false;
+    return;
+  }
+  window.location.reload();
+}
 let isLoading = false;
 let allLoaded = false;
 let prefetchedHistory = null;
@@ -641,6 +651,7 @@ function selectComposerTarget(button) {
 if (composer) {
   composerCancel.addEventListener("click", () => clearComposerTarget(true));
   composerText.addEventListener("input", () => {
+    if (refreshAfterDraft && !composerText.value) refreshChatWhenReady();
     composerText.style.height = "auto";
     composerText.style.height = `${Math.min(composerText.scrollHeight, 160)}px`;
   });
@@ -687,6 +698,7 @@ if (composer) {
       );
     } finally {
       sendPending = false;
+      if (refreshAfterDraft && !composerText.value) refreshChatWhenReady();
       updateComposerAvailability();
       if (!composerText.disabled) composerText.focus();
     }
@@ -1245,7 +1257,7 @@ function applyPendingReactions(root, msgId) {
 document.addEventListener("tg:event", (e) => {
   const data = e.detail;
   if (data.type === "resync_required") {
-    window.location.reload();
+    refreshChatWhenReady();
     return;
   }
   if (data.type === "transcript_snapshot") {
@@ -1273,7 +1285,7 @@ document.addEventListener("tg:event", (e) => {
     !data.scope_known &&
     ["message", "edited", "action"].includes(data.type)
   ) {
-    window.location.reload();
+    refreshChatWhenReady();
     return;
   }
   if (

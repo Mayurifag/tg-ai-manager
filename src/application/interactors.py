@@ -77,6 +77,7 @@ class ChatPage:
     chats: List[Chat]
     snapshot: str
     next_offset: Optional[int]
+    stale: bool = False
 
 
 class ChatSnapshotExpired(Exception):
@@ -172,6 +173,17 @@ class ChatInteractor:
             # the epoch ensures eviction cannot make its old version look new.
             self._message_version_epoch += 1
 
+    def navigation_preview(self) -> Optional[List[Chat]]:
+        if self._chat_list is None:
+            return None
+        age = time.monotonic() - self._chat_list[0]
+        if age < 300 and (
+            age >= CHAT_LIST_TTL
+            or self._chat_list_scan_revision != self._chat_list_revision
+        ):
+            return self._chat_list[1]
+        return None
+
     async def get_chat_page(
         self,
         snapshot: Optional[str] = None,
@@ -180,6 +192,7 @@ class ChatInteractor:
         *,
         limit: int = CHAT_PAGE_SIZE,
         prefetch: bool = True,
+        navigation: bool = False,
         check_current: Optional[Callable[[], None]] = None,
     ) -> ChatPage:
         raise_if_task_stopped()
@@ -190,9 +203,16 @@ class ChatInteractor:
             if now - last_used >= CHAT_SNAPSHOT_TTL:
                 del self._chat_snapshots[key]
 
+        stale = False
         if snapshot is None:
-            chats = await self.get_chat_list(
-                refresh=refresh, check_current=check_current
+            preview = self.navigation_preview() if navigation and not refresh else None
+            stale = preview is not None
+            chats = (
+                preview
+                if stale
+                else await self.get_chat_list(
+                    refresh=refresh, check_current=check_current
+                )
             )
             raise_if_task_stopped()
             if check_current is not None:
@@ -214,9 +234,9 @@ class ChatInteractor:
         self._chat_snapshots.move_to_end(snapshot)
         end = offset + limit
         page_chats = chats[offset:end]
-        if prefetch:
+        if prefetch and not stale:
             self._queue_prefetch(page_chats)
-        return ChatPage(page_chats, snapshot, end if end < len(chats) else None)
+        return ChatPage(page_chats, snapshot, end if end < len(chats) else None, stale)
 
     async def get_chat_list(
         self,

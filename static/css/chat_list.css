@@ -116,6 +116,18 @@
   vertical-align: middle;
 }
 
+.chat-photo {
+  position: relative;
+  overflow: hidden;
+}
+.chat-photo img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
 .unread {
   color: #ff6b6b;
   font-weight: bold;
@@ -137,7 +149,7 @@
   z-index: 2;
   background: transparent;
   border: none;
-  color: #666;
+  color: #b7b7bd;
   font-size: 0.75rem;
   font-weight: 500;
   white-space: nowrap;
@@ -147,7 +159,8 @@
   transition:
     opacity 0.2s ease-in-out,
     color 0.2s;
-  padding: 2px 4px;
+  padding: 6px 8px;
+  min-height: 32px;
 
   margin-left: 0.5rem;
 }
