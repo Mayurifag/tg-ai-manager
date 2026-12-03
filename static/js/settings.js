@@ -439,7 +439,7 @@ async function enrichRuleCards() {
         if (typeof data.name !== "string") throw new Error("Invalid chat info");
         if (controller.signal.aborted) return;
         const avatar = data.avatar_url
-          ? `<img src="${window.TG.escapeHtml(window.TG.accountPath(data.avatar_url))}" alt="" style="width:100%;height:100%;border-radius:50%;object-fit:cover;">`
+          ? `<img data-media-src="${window.TG.escapeHtml(window.TG.accountPath(data.avatar_url))}" alt="" style="width:100%;height:100%;border-radius:50%;object-fit:cover;">`
           : window.TG.escapeHtml(data.name.charAt(0).toUpperCase());
         for (const { element, kind } of elements) {
           element.querySelector(

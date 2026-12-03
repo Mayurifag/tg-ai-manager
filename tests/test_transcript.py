@@ -248,7 +248,7 @@ class TranscriptStream(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIn(
             'class="custom-emoji" '
-            'src="/media/custom_emoji/5217979398820499845" alt="⭐"',
+            'data-media-src="/media/custom_emoji/5217979398820499845" alt="⭐"',
             html,
         )
 

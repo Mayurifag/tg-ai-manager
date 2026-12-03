@@ -10,7 +10,7 @@
     <a href="{{ prefix }}/" class="setting-option sidebar-link" aria-label="{{ name }}" title="{{ name }}"{% if current_account_id == id %} aria-current="page"{% endif %}>
         <span class="account-nav-avatar" aria-hidden="true">
             <span>{{ name.lstrip('@')[:1] | upper }}</span>
-            {% if avatar_id %}<img src="{{ prefix }}{{ url_for('media.get_avatar', chat_id=avatar_id) }}" alt="" loading="lazy">{% endif %}
+            {% if avatar_id %}<img data-media-src="{{ prefix }}{{ url_for('media.get_avatar', chat_id=avatar_id) }}" alt="" loading="lazy">{% endif %}
         </span>
         <span class="sidebar-label">{{ name }}</span>
     </a>

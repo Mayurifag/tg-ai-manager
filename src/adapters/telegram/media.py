@@ -483,7 +483,11 @@ class MediaManager:
             if not isinstance(media, MessageMediaPhoto) and not sticker:
                 continue
             key = (chat_id, message.id)
-            if key not in self._preview_pending and not self._preview_queue.full():
+            if (
+                key not in self._preview_pending
+                and not self._preview_queue.full()
+                and self._get(("media", chat_id, message.id, "preview")) is None
+            ):
                 self._preview_pending.add(key)
                 self._preview_queue.put_nowait((chat_id, message.id))
         for message in parsed:
@@ -493,6 +497,7 @@ class MediaManager:
                 and message.sender_id
                 and key not in self._preview_pending
                 and not self._preview_queue.full()
+                and self._get(("avatar", message.sender_id)) is None
             ):
                 self._preview_pending.add(key)
                 self._preview_queue.put_nowait((message.sender_id, None))

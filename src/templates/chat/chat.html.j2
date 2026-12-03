@@ -26,7 +26,7 @@ Messages
 {% if chat %}
 <div class="chat-profile">
     {% if chat.image_url %}
-    <img src="{{ account_path_prefix }}{{ chat.image_url }}" alt="" class="chat-profile-avatar">
+    <img data-media-src="{{ account_path_prefix }}{{ chat.image_url }}" alt="" class="chat-profile-avatar">
     {% else %}
     <div class="chat-profile-avatar chat-profile-placeholder">
         {{ chat.name[0] | upper }}

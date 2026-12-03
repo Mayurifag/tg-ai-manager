@@ -4,7 +4,7 @@
     <button type="button" class="reaction-pill {{ 'chosen' if r.is_chosen else '' }}"
         data-msg-id="{{ msg.id }}" data-emoji="{{ r.custom_emoji_id if r.custom_emoji_id else r.emoji }}"
         aria-pressed="{{ 'true' if r.is_chosen else 'false' }}" aria-label="React {% if album_index %}to album item {{ album_index }} {% endif %}with {{ r.emoji }}">
-        {% if r.custom_emoji_id %}<img class="custom-emoji" src="{{ media_root }}/custom_emoji/{{ r.custom_emoji_id }}" alt="{{ r.emoji }}" loading="lazy">
+        {% if r.custom_emoji_id %}<img class="custom-emoji" data-media-src="{{ media_root }}/custom_emoji/{{ r.custom_emoji_id }}" alt="{{ r.emoji }}" loading="lazy">
         {% else %}<span>{{ r.emoji }}</span>{% endif %}
         <span class="reaction-count">{{ r.count }}</span>
     </button>
@@ -55,7 +55,7 @@
     {% if not msg.is_outgoing %}
     <div class="message-avatar">
         {% if msg.avatar_url %}
-        <img src="{{ account_path_prefix | default('') }}{{ msg.avatar_url }}" alt="" loading="lazy">
+        <img data-media-src="{{ account_path_prefix | default('') }}{{ msg.avatar_url }}" alt="" loading="lazy">
         {% else %}
         <div class="avatar-placeholder" style="background-color: {{ msg.sender_color or 'var(--surface-border)' }}">{{ msg.sender_initials or '?' }}</div>
         {% endif %}

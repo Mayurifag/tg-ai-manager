@@ -46,7 +46,7 @@ window.renderCustomEmojis = function (container) {
     image.alt = element.textContent;
     image.loading = "lazy";
     image.decoding = "async";
-    image.src = window.TG.accountPath(`/media/custom_emoji/${documentId}`);
+    image.dataset.mediaSrc = window.TG.accountPath(`/media/custom_emoji/${documentId}`);
     element.replaceWith(image);
   }
 };

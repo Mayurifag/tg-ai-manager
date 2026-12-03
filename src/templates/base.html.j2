@@ -66,7 +66,7 @@
             <div class="user-profile-section">
                 <div class="sidebar-avatar" aria-hidden="true">
                     <span>{{ sidebar_name.lstrip('@')[:1] | upper or '?' }}</span>
-                    {% if profile_avatar_id %}<img src="{{ account_path_prefix }}{{ url_for('media.get_avatar', chat_id=profile_avatar_id) }}" alt="">{% endif %}
+                    {% if profile_avatar_id %}<img data-media-src="{{ account_path_prefix }}{{ url_for('media.get_avatar', chat_id=profile_avatar_id) }}" alt="">{% endif %}
                 </div>
                 <div class="sidebar-user-info">
                     <div class="sidebar-username" title="{{ sidebar_name }}">{{ sidebar_name }}</div>
@@ -157,6 +157,7 @@
             prefix: {{ account_path_prefix | tojson }}
         };
     </script>
+    <script src="/static/js/visible-media.js?t={{ 'static/js/visible-media.js' | file_mtime }}"></script>
     <script src="/static/js/base.js?t={{ 'static/js/base.js' | file_mtime }}"></script>
     {% block scripts %}{% endblock %}
 </body>

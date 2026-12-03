@@ -433,8 +433,9 @@ class AccountScope(unittest.IsolatedAsyncioTestCase):
         ):
             self.assertIn(f'aria-label="Account: {name}"', html)
             self.assertIn(f'href="{prefix}/chat/42"', html)
-            self.assertIn(f'src="{prefix}/media/avatar/42"', html)
-            self.assertIn(f'src="{prefix}/media/avatar/{avatar_id}"', html)
+            self.assertIn(f'data-media-src="{prefix}/media/avatar/42"', html)
+            self.assertIn(f'data-media-src="{prefix}/media/avatar/{avatar_id}"', html)
+            self.assertNotIn(f' src="{prefix}/media/avatar/', html)
             self.assertIn(f'aria-label="{name}"', html)
         self.assertNotIn('class="chat-account"', html)
 
