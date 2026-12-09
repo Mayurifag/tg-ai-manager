@@ -98,11 +98,19 @@ async def stream_document(chat_id: int, msg_id: int):
     raw_range = request.headers.get("Range") if request.method == "GET" else None
     if raw_range:
         requested = request.range
-        interval = (
-            requested.range_for_length(size)
-            if requested and requested.units == "bytes" and len(requested.ranges) == 1
-            else None
-        )
+        interval = None
+        if (
+            size
+            and requested
+            and requested.units == "bytes"
+            and len(requested.ranges) == 1
+        ):
+            first, _ = requested.ranges[0]
+            interval = (
+                (max(0, size + first), size)
+                if first < 0
+                else requested.range_for_length(size)
+            )
         if interval is None:
             response = await make_response("", 416)
             response.headers["Content-Range"] = f"bytes */{size}"

@@ -672,16 +672,18 @@ class MediaManager:
         for attempt in range(2):
             if not remaining:
                 return
+            block_size = min(512 * 1024, max(4096, 1 << (remaining - 1).bit_length()))
+            skip = offset % block_size
             iterator = self.client.iter_download(
                 document,
-                offset=offset,
-                chunk_size=65536,
-                request_size=524288,
+                offset=offset - skip,
+                request_size=block_size,
                 file_size=document.size,
             )
             try:
                 async for chunk in iterator:
-                    data = bytes(chunk[:remaining])
+                    data = bytes(chunk[skip : skip + remaining])
+                    skip = 0
                     remaining -= len(data)
                     offset += len(data)
                     yield data

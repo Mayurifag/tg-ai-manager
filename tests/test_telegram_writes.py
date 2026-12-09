@@ -1,10 +1,11 @@
 import asyncio
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, call, patch
 
 from telethon import errors, functions, types, utils
 
+from src.adapters.telegram import TelethonAdapter
 from src.adapters.telegram.chat_query_ops import ChatQueryOps
 from src.adapters.telegram.event_handlers import EventHandlers
 from src.adapters.telegram.message_parser import MessageParser
@@ -24,14 +25,14 @@ class TelegramWrites(unittest.IsolatedAsyncioTestCase):
         ops = WriteOps(client, None, queue, None)
         await queue.start()
         try:
-            completions = [
+            pending = [
                 await ops.queue_message(42, "Topic message", topic_id=7),
                 await ops.queue_message(42, "Topic reply", topic_id=7, reply_to=9),
                 await ops.queue_message(
                     42, "Channel comment", reply_to=11, comment=True
                 ),
             ]
-            for result in await asyncio.gather(*completions):
+            for result in await asyncio.gather(*(m.completion for m in pending)):
                 self.assertIsNone(result.error)
                 self.assertFalse(result.uncertain)
         finally:
@@ -64,9 +65,9 @@ class TelegramWrites(unittest.IsolatedAsyncioTestCase):
         ops = WriteOps(client, None, queue, None)
         await queue.start()
         try:
-            rejected = await (await ops.queue_message(42, "Rejected"))
-            unknown = await (await ops.queue_message(42, "Unknown"))
-            limited = await (await ops.queue_message(42, "Too soon"))
+            rejected = await (await ops.queue_message(42, "Rejected")).completion
+            unknown = await (await ops.queue_message(42, "Unknown")).completion
+            limited = await (await ops.queue_message(42, "Too soon")).completion
         finally:
             await queue.stop()
             await ops.close()
@@ -91,6 +92,35 @@ class TelegramWrites(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(await ops._send_reaction(42, 1, "👍"))
         self.assertIsNotNone(ops._reaction_blocked(42, 1))
         self.assertIsNone(ops._reaction_blocked(42, 2))
+
+    async def test_retirement_resolves_inflight_and_queued_messages(self):
+        started = asyncio.Event()
+
+        async def send(*args, **kwargs):
+            started.set()
+            await asyncio.Future()
+
+        adapter = TelethonAdapter(None, 1, "fixture")
+        self.addAsyncCleanup(adapter.disconnect)
+        with (
+            patch.object(
+                adapter.client, "get_input_entity", return_value=types.InputPeerChat(42)
+            ),
+            patch.object(adapter.client, "send_message", side_effect=send) as transport,
+        ):
+            await adapter._write_queue.start()
+            async with asyncio.timeout(2):
+                first = await adapter.queue_message(42, "First")
+                await started.wait()
+                second = await adapter.queue_message(42, "Second")
+                adapter.retire()
+                inflight, queued = await asyncio.gather(
+                    first.completion, second.completion
+                )
+                self.assertTrue(inflight.uncertain)
+                self.assertFalse(queued.uncertain)
+                self.assertIsNotNone(queued.error)
+            transport.assert_awaited_once()
 
     async def test_manual_read_retries_same_bound_without_blocking_other_work(self):
         first_write, finished, unrelated = (asyncio.Event() for _ in range(3))
@@ -145,10 +175,17 @@ class TelegramWrites(unittest.IsolatedAsyncioTestCase):
             await queue.stop()
             await ops.close()
 
-    async def test_selective_read_rechecks_unread_state_after_flood_wait(self):
-        for still_eligible in (True, False):
-            with self.subTest(still_eligible=still_eligible):
-                await self.check_selective_read_retry(still_eligible)
+    async def test_selective_read_rechecks_unread_state_before_retry(self):
+        for error, still_eligible in (
+            (errors.FloodWaitError(None, capture=1), True),
+            (errors.FloodWaitError(None, capture=1), False),
+            (ConnectionResetError(), True),
+            (ConnectionResetError(), False),
+        ):
+            with self.subTest(
+                error=type(error).__name__, still_eligible=still_eligible
+            ):
+                await self.check_selective_read_retry(error, still_eligible)
 
     async def test_false_automatic_read_ack_checks_the_server_read_bound(self):
         peer = types.InputPeerChannel(42, 1)
@@ -180,12 +217,15 @@ class TelegramWrites(unittest.IsolatedAsyncioTestCase):
                     events.append(event)
                     received.set()
 
-                on_success = AsyncMock()
+                confirmed = asyncio.Event()
+                on_success = AsyncMock(side_effect=confirmed.set)
                 client, queue = Client(), TelegramWriteQueue()
+                if read_max < 9:
+                    client.send_read_acknowledge.side_effect = [False, True]
                 ops = ReadOps(client, queue, receive)
                 await queue.start()
                 try:
-                    async with asyncio.timeout(2):
+                    async with asyncio.timeout(3):
                         await ops.mark_automatic_as_read(
                             chat_id,
                             None,
@@ -196,17 +236,17 @@ class TelegramWrites(unittest.IsolatedAsyncioTestCase):
                             chat_name="Fixture",
                             topic_name=None,
                         )
+                        await received.wait()
                         await queue._queue.join()
-                        client.send_read_acknowledge.assert_awaited_once_with(
-                            peer, max_id=9
-                        )
                         self.assertEqual(len(requests), 1)
                         self.assertIsInstance(
                             requests[0], functions.messages.GetPeerDialogsRequest
                         )
                         self.assertEqual(requests[0].peers[0].peer, peer)
                         if read_max == 9:
-                            await received.wait()
+                            client.send_read_acknowledge.assert_awaited_once_with(
+                                peer, max_id=9
+                            )
                             self.assertEqual(
                                 [
                                     (e.type, e.read_origin, e.read_through)
@@ -214,14 +254,22 @@ class TelegramWrites(unittest.IsolatedAsyncioTestCase):
                                 ],
                                 [("read", "remote", 9)],
                             )
+                            on_success.assert_not_awaited()
                         else:
-                            self.assertFalse(events)
-                        on_success.assert_not_awaited()
+                            await confirmed.wait()
+                            self.assertEqual(
+                                client.send_read_acknowledge.await_args_list,
+                                [call(peer, max_id=9)] * 2,
+                            )
+                            self.assertEqual(
+                                [e.read_origin for e in events], ["automatic"]
+                            )
+                            on_success.assert_awaited_once()
                 finally:
                     await queue.stop()
                     await ops.close()
 
-    async def check_selective_read_retry(self, still_eligible):
+    async def check_selective_read_retry(self, error, still_eligible):
         limited, rechecked, unrelated, completed = (asyncio.Event() for _ in range(4))
         peer = types.PeerUser(42)
 
@@ -232,7 +280,7 @@ class TelegramWrites(unittest.IsolatedAsyncioTestCase):
             async def __call__(self, request):
                 if not limited.is_set():
                     limited.set()
-                    raise errors.FloodWaitError(request, capture=1)
+                    raise error
                 rechecked.set()
                 return SimpleNamespace(
                     dialogs=[
@@ -311,13 +359,22 @@ class TelegramWrites(unittest.IsolatedAsyncioTestCase):
 
         client = Client()
         ops = ChatQueryOps(client, None, None)
-        with patch("src.adapters.telegram.chat_query_ops.time") as clock:
+        with (
+            patch("src.adapters.telegram.chat_query_ops.time") as clock,
+            patch("src.adapters.telegram.chat_query_ops.logger") as logger,
+        ):
             for now, expected_attempts in ((0, 2), (299, 2), (300, 4), (600, 4)):
                 clock.monotonic.return_value = now
                 self.assertEqual(
                     [chat.id for chat in await ops.get_all_unread_chats([1, 2])], [2]
                 )
                 self.assertEqual(client.private_lookups, expected_attempts)
+            logger.warning.assert_called_once_with(
+                "reconcile_chat_unavailable",
+                chat_id=1,
+                category="ChannelPrivateError",
+                retry_after_seconds=300,
+            )
 
     async def test_partial_reactions_use_authoritative_selection(self):
         emoji = types.ReactionEmoji("👍")

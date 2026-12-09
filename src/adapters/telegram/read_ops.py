@@ -40,6 +40,16 @@ class ReadNotConfirmed(RuntimeError):
         self.outcome = "false" if response is False else type(response).__name__
 
 
+def _read_retry_delay(error: Exception, attempt: int) -> int | None:
+    if attempt >= MAX_READ_ATTEMPTS:
+        return None
+    if isinstance(error, (errors.FloodWaitError, errors.FloodPremiumWaitError)):
+        return max(1, error.seconds)
+    if isinstance(error, (OSError, errors.ServerError, errors.TimedOutError)):
+        return 2 ** (attempt - 1)
+    return None
+
+
 async def _run_queued_read(
     operation: Callable[[], Awaitable[None]], *, name: str
 ) -> None:
@@ -170,18 +180,37 @@ class ReadOps:
             attempts += 1
             try:
                 await _run_queued_read(perform, name="queued_automatic_read")
-            except (errors.FloodWaitError, errors.FloodPremiumWaitError) as error:
+            except Exception as error:
+                delay = _read_retry_delay(error, attempts)
                 if (
-                    attempts >= MAX_READ_ATTEMPTS
+                    attempts == 1
+                    and isinstance(error, ReadNotConfirmed)
+                    and error.outcome == "false"
+                ):
+                    delay = 1
+                if (
+                    delay is None
                     or self._delayed_automatic_reads >= MAX_DELAYED_AUTOMATIC_READS
                 ):
-                    raise
-                delay = max(1, error.seconds)
+                    logger.error(
+                        "mark_as_read_failed",
+                        chat_id=chat_id,
+                        topic_id=topic_id,
+                        max_id=max_id,
+                        origin="automatic",
+                        attempts=attempts,
+                        category=type(error).__name__,
+                        response=error.outcome
+                        if isinstance(error, ReadNotConfirmed)
+                        else None,
+                    )
+                    return
                 logger.warning(
-                    "automatic_read_flood_wait",
+                    "automatic_read_retry",
                     chat_id=chat_id,
                     topic_id=topic_id,
                     seconds=delay,
+                    category=type(error).__name__,
                 )
                 self._delayed_automatic_reads += 1
                 self._start_task(retry_after(delay))
@@ -359,18 +388,10 @@ class ReadOps:
             )
         except Exception as error:
             raise_if_task_stopped()
-            flood = isinstance(
-                error, (errors.FloodWaitError, errors.FloodPremiumWaitError)
-            )
-            if attempt < MAX_READ_ATTEMPTS and (
-                flood
-                or isinstance(
-                    error, (OSError, errors.ServerError, errors.TimedOutError)
-                )
-            ):
-                delay = error.seconds if flood else 2 ** (attempt - 1)
+            delay = _read_retry_delay(error, attempt)
+            if delay is not None:
                 self._start_task(
-                    self._enqueue_after_delay(key, pending, attempt + 1, max(1, delay))
+                    self._enqueue_after_delay(key, pending, attempt + 1, delay)
                 )
                 return
             self._report_manual_failure(key, pending, error)
@@ -442,20 +463,8 @@ class ReadOps:
                 if self._closed:
                     return False
 
-        except errors.FloodWaitError:
+        except Exception:
             raise_if_task_stopped()
-            raise
-        except Exception as e:
-            raise_if_task_stopped()
-            logger.error(
-                "mark_as_read_failed",
-                chat_id=chat_id,
-                topic_id=topic_id,
-                origin=origin,
-                max_id=max_id,
-                response=e.outcome if isinstance(e, ReadNotConfirmed) else None,
-                category=type(e).__name__,
-            )
             raise
 
         key = (chat_id, topic_id)

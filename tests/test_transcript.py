@@ -7,12 +7,13 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 from quart import request
-from telethon import events, types
+from telethon import TelegramClient, events, types
+from telethon.sessions import MemorySession
 
 from src.adapters.telegram.event_handlers import EventHandlers
 from src.adapters.telegram.media import MediaManager
 from src.adapters.telegram.message_parser import MessageParser
-from src.adapters.telegram.write_ops import MessageSendResult, WriteOps
+from src.adapters.telegram.write_ops import MessageSendResult, PendingMessage, WriteOps
 from src.application.interactors import ChatInteractor
 from src.domain.models import (
     Chat,
@@ -68,7 +69,7 @@ class TranscriptStream(unittest.IsolatedAsyncioTestCase):
     async def confirm_send(*args, **kwargs):
         completion = asyncio.get_running_loop().create_future()
         completion.set_result(MessageSendResult())
-        return completion
+        return PendingMessage(completion)
 
     async def get_chat(self, chat_id):
         return Chat(chat_id, "Fixture", 0, self.chat_type)
@@ -178,7 +179,7 @@ class TranscriptStream(unittest.IsolatedAsyncioTestCase):
 
         async def enqueue(*args, **kwargs):
             submitted.set()
-            return completion
+            return PendingMessage(completion)
 
         self.adapter.queue_message.side_effect = enqueue
         async with (
@@ -229,11 +230,75 @@ class TranscriptStream(unittest.IsolatedAsyncioTestCase):
                     json={"text": "Draft"},
                 )
             self.assertEqual(response.status_code, 504)
-            self.assertEqual((await response.get_json())["code"], "delivery_unknown")
+            self.assertEqual((await response.get_json())["code"], "not_sent")
             await queue.enqueue(finish)
             release_worker.set()
             await drained.wait()
         transport.send_message.assert_not_awaited()
+
+    async def test_account_change_reports_whether_a_send_started(self):
+        async with self.app.test_app(), asyncio.timeout(3):
+            for started, code in ((False, "not_sent"), (True, "delivery_unknown")):
+                with self.subTest(started=started):
+                    submitted = asyncio.Event()
+                    message = PendingMessage(asyncio.get_running_loop().create_future())
+
+                    async def enqueue(*args, **kwargs):
+                        submitted.set()
+                        return message
+
+                    self.adapter._retired = False
+                    self.adapter.queue_message.side_effect = enqueue
+                    async with asyncio.TaskGroup() as tasks:
+                        response = tasks.create_task(
+                            self.app.test_client().post(
+                                "/accounts/1/api/chat/42/messages",
+                                headers=self.mutation_headers(),
+                                json={"text": "Draft"},
+                            )
+                        )
+                        await submitted.wait()
+                        message.send_started = started
+                        self.adapter._retired = True
+                        message.completion.set_result(
+                            MessageSendResult("Old account result")
+                        )
+                    self.assertEqual(response.result().status_code, 409)
+                    payload = await response.result().get_json()
+                    self.assertEqual(payload["code"], code)
+                    self.assertNotIn("Old account result", payload["error"])
+
+    async def test_send_deadline_during_telegram_call_keeps_delivery_unknown(self):
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def send(*args, **kwargs):
+            started.set()
+            await release.wait()
+            return self.messages[0]
+
+        transport = SimpleNamespace(
+            get_input_entity=AsyncMock(return_value=types.InputPeerChat(42)),
+            send_message=AsyncMock(side_effect=send),
+        )
+        queue = TelegramWriteQueue()
+        self.addAsyncCleanup(queue.stop)
+        await queue.start()
+        self.adapter.queue_message = WriteOps(
+            transport, None, queue, None
+        ).queue_message
+        async with self.app.test_app(), asyncio.timeout(3):
+            with patch("src.web.routes.chat.SEND_CONFIRMATION_TIMEOUT", 0.05):
+                response = await self.app.test_client().post(
+                    "/accounts/1/api/chat/42/messages",
+                    headers=self.mutation_headers(),
+                    json={"text": "Draft"},
+                )
+            self.assertTrue(started.is_set())
+            self.assertEqual(response.status_code, 504)
+            self.assertEqual((await response.get_json())["code"], "delivery_unknown")
+            release.set()
+            await queue._queue.join()
+        transport.send_message.assert_awaited_once()
 
     async def test_topic_catches_up_once_then_delivers_live_events(self):
         @self.app.context_processor
@@ -301,6 +366,46 @@ class TranscriptStream(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(poster.mimetype, "image/jpeg")
         self.assertEqual(await poster.get_data(), b"\xff\xd8poster\xff\xd9")
         adapter.download_media.assert_awaited_once_with(42, 2, "poster")
+
+    async def test_video_range_requests_fetch_only_the_needed_blocks(self):
+        data = bytes(range(251)) * 5000
+        document = types.Document(
+            1, 1, b"x", datetime.now(UTC), "video/mp4", len(data), 1, []
+        )
+        telegram = TelegramClient(MemorySession(), 1, "fixture")
+        telegram.session.set_dc(1, "localhost", 443)
+        self.addAsyncCleanup(telegram.disconnect)
+        media = MediaManager(telegram)
+        self.addAsyncCleanup(media.close)
+        self.adapter.get_stream_document = AsyncMock(return_value=document)
+        self.adapter.stream_document = media.open_document_stream
+        reads = []
+
+        async def read(_, rpc):
+            block = data[rpc.offset : rpc.offset + rpc.limit]
+            reads.append(len(block))
+            return SimpleNamespace(bytes=block)
+
+        async with self.app.test_app():
+            client = self.app.test_client()
+            with patch.object(telegram, "_call", side_effect=read):
+                for header, start, end, budget in (
+                    ("bytes=0-1", 0, 2, 4096),
+                    ("bytes=524287-524288", 524287, 524289, 8192),
+                    ("bytes=-2000000", 0, len(data), len(data)),
+                ):
+                    with self.subTest(header=header):
+                        reads.clear()
+                        response = await client.get(
+                            "/accounts/1/media/stream/42/2", headers={"Range": header}
+                        )
+                        self.assertEqual(response.status_code, 206)
+                        self.assertEqual(
+                            response.headers["Content-Range"],
+                            f"bytes {start}-{end - 1}/{len(data)}",
+                        )
+                        self.assertEqual(await response.get_data(), data[start:end])
+                        self.assertLessEqual(sum(reads), budget)
 
     async def test_video_sticker_autoplays_with_custom_reaction_fallback(self):
         sticker = self.message(2, "")

@@ -191,16 +191,20 @@ class ChatQueryOps:
         """Read server state in batches without loading avatars or histories."""
         check()
 
-        def defer(chat_id: int) -> None:
+        def defer(chat_id: int, error: Exception) -> None:
             previous = self._unavailable_chats.get(chat_id)
             delay = min(previous[1] * 2, 3600) if previous else 300
             self._unavailable_chats[chat_id] = time.monotonic() + delay, delay
             self._unavailable_chats.move_to_end(chat_id)
             while len(self._unavailable_chats) > MAX_UNAVAILABLE_CHATS:
                 self._unavailable_chats.popitem(last=False)
-            logger.warning(
-                "reconcile_chat_unavailable", chat_id=chat_id, retry_after_seconds=delay
-            )
+            if previous is None:
+                logger.warning(
+                    "reconcile_chat_unavailable",
+                    chat_id=chat_id,
+                    category=type(error).__name__,
+                    retry_after_seconds=delay,
+                )
 
         peers = []
         for chat_id in sorted(set(chat_ids)):
@@ -215,9 +219,9 @@ class ChatQueryOps:
                     raise LookupError("Telegram did not return the chat")
                 check()
                 peers.append((chat_id, InputDialogPeer(peer=peer)))
-            except LookupError, ValueError, errors.ChannelPrivateError:
+            except (LookupError, ValueError, errors.ChannelPrivateError) as error:
                 check()
-                defer(chat_id)
+                defer(chat_id, error)
 
         results = []
 
@@ -231,10 +235,10 @@ class ChatQueryOps:
                 errors.ChannelPrivateError,
                 errors.ChannelInvalidError,
                 errors.PeerIdInvalidError,
-            ):
+            ) as error:
                 check()
                 if len(batch) == 1:
-                    defer(batch[0][0])
+                    defer(batch[0][0], error)
                 else:
                     middle = len(batch) // 2
                     await lookup(batch[:middle])

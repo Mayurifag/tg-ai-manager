@@ -37,6 +37,12 @@ class MessageSendResult:
     retry_after: int | None = None
 
 
+@dataclass(eq=False)
+class PendingMessage:
+    completion: asyncio.Future[MessageSendResult]
+    send_started: bool = False
+
+
 class WriteOps:
     def __init__(
         self,
@@ -55,6 +61,7 @@ class WriteOps:
         self._pending_automatic_reactions: set[tuple[int, int, str]] = set()
         self._uncertain_reactions: set[tuple[int, int]] = set()
         self._reaction_retry_at = 0.0
+        self._pending_messages: set[PendingMessage] = set()
         self._closed = False
         self._read_ops = ReadOps(
             client=client,
@@ -62,8 +69,19 @@ class WriteOps:
             dispatch_fn=dispatch_fn,
         )
 
-    async def close(self) -> None:
+    def retire_writes(self) -> None:
         self._closed = True
+        for message in self._pending_messages:
+            if not message.completion.done():
+                message.completion.set_result(
+                    MessageSendResult(uncertain=True)
+                    if message.send_started
+                    else MessageSendResult("The account disconnected before sending.")
+                )
+        self._pending_messages.clear()
+
+    async def close(self) -> None:
+        self.retire_writes()
         self._pending_automatic_reactions.clear()
         self._uncertain_reactions.clear()
         await self._read_ops.close()
@@ -120,11 +138,12 @@ class WriteOps:
         reply_to: Optional[int] = None,
         *,
         comment: bool = False,
-    ) -> asyncio.Future[MessageSendResult]:
+    ) -> PendingMessage:
         if self._closed:
             raise RuntimeError("Write operations are closed")
 
         completion = asyncio.get_running_loop().create_future()
+        message = PendingMessage(completion)
         rejected = (
             "Telegram could not send the comment."
             if comment
@@ -134,21 +153,17 @@ class WriteOps:
         async def send() -> None:
             if completion.done():
                 return
-            result = MessageSendResult(uncertain=True)
-            rpc_started = False
+            result = MessageSendResult(rejected)
             try:
                 if self._closed:
-                    result = MessageSendResult(rejected)
                     return
                 entity = await self.client.get_input_entity(chat_id)
                 if not entity:
                     raise LookupError("Telegram did not return the chat")
-                if completion.done():
+                if completion.done() or self._closed:
                     return
-                if self._closed:
-                    result = MessageSendResult(rejected)
-                    return
-                rpc_started = True
+                message.send_started = True
+                result = MessageSendResult(uncertain=True)
                 target = reply_to or topic_id
                 if comment:
                     sent = await self.client.send_message(
@@ -174,7 +189,7 @@ class WriteOps:
                     chat_id=chat_id,
                     category=type(error).__name__,
                 )
-                if not rpc_started or (
+                if (
                     isinstance(error, errors.RPCError)
                     and 400 <= abs(error.code or 0) < 500
                     and not isinstance(error, errors.TimedOutError)
@@ -188,7 +203,9 @@ class WriteOps:
                     completion.set_result(result)
 
         await self._write_queue.enqueue(send)
-        return completion
+        self._pending_messages.add(message)
+        completion.add_done_callback(lambda _: self._pending_messages.discard(message))
+        return message
 
     async def send_reaction(self, chat_id: int, msg_id: int, emoji: str) -> bool:
         if self._closed:

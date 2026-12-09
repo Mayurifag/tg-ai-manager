@@ -321,13 +321,14 @@ async def send_message(chat_id: int):
             check()
             if not repository.is_connected():
                 raise AccountChanged()
-            completion = await repository.queue_message(
+            message = await repository.queue_message(
                 chat_id,
                 body["text"],
                 body["topic_id"],
                 body["reply_to"],
                 comment=comment,
             )
+            request._message_delivery = message
     except WriteQueueFull:
         return jsonify(
             error="Telegram is busy; the message was not queued. Try again.",
@@ -335,8 +336,13 @@ async def send_message(chat_id: int):
         ), 503
     try:
         async with asyncio.timeout(SEND_CONFIRMATION_TIMEOUT):
-            result = await completion
+            result = await message.completion
     except TimeoutError:
+        if not message.send_started:
+            return jsonify(
+                error="The request timed out. Nothing was sent. Try again.",
+                code="not_sent",
+            ), 504
         return jsonify(error=DELIVERY_UNKNOWN, code="delivery_unknown"), 504
     if result.uncertain:
         return jsonify(error=DELIVERY_UNKNOWN, code="delivery_unknown"), 504

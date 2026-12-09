@@ -11,7 +11,7 @@ from src.domain.errors import InvalidRuleConfiguration
 from src.web.routes.accounts import accounts_bp, combined_scope_is_current
 from src.web.routes.auth import auth_bp
 from src.web.routes.brief import brief_bp
-from src.web.routes.chat import chat_bp
+from src.web.routes.chat import DELIVERY_UNKNOWN, chat_bp
 from src.web.routes.forum import forum_bp
 from src.web.routes.health import health_bp
 from src.web.routes.media import media_bp
@@ -82,11 +82,16 @@ def register_routes(app: Quart):
         return response
 
     @app.errorhandler(AccountChanged)
-    async def account_changed(_error):
+    def account_changed(_error=None):
         message = "The Telegram account changed. Reload and try again."
+        if request.endpoint == "chat.send_message":
+            delivery = getattr(request, "_message_delivery", None)
+            if delivery is not None and delivery.send_started:
+                return jsonify(error=DELIVERY_UNKNOWN, code="delivery_unknown"), 409
+            return jsonify(error=message, code="not_sent"), 409
         if request_path().startswith("/api/"):
             return jsonify({"error": message}), 409
-        return message, 409
+        return app.response_class(message, status=409, mimetype="text/plain")
 
     @app.errorhandler(InvalidRuleConfiguration)
     async def invalid_rule_configuration(error):
@@ -253,12 +258,7 @@ def register_routes(app: Quart):
         if hasattr(body, "__aenter__") and hasattr(body, "__aexit__"):
             async with body:
                 pass
-        message = "The Telegram account changed. Reload and try again."
-        if request_path().startswith("/api/"):
-            replacement = jsonify({"error": message})
-            replacement.status_code = 409
-            return replacement
-        return app.response_class(message, status=409, mimetype="text/plain")
+        return await app.make_response(account_changed())
 
     @app.teardown_request
     async def release_account_mutation_lock(_error):

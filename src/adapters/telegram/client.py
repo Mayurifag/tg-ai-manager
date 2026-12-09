@@ -217,6 +217,7 @@ class TelethonAdapter(ChatQueryOps, ForumOps, WriteOps, EventHandlers):
 
     def retire(self) -> None:
         self._retired = True
+        self.retire_writes()
         self.stickers.retire()
         # Quiesce writes and QR waits before any asynchronous teardown starts.
         self._write_queue.retire()
