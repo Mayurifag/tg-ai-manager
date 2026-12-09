@@ -74,15 +74,19 @@ class StickerThumbnails(unittest.IsolatedAsyncioTestCase):
         pack = fake.installed[0]
         document = fake.docs[fake.grouped[pack][0]]
         app = fixture_app(fake)
-        app.tg_adapter.get_stream_document = AsyncMock(return_value=document)
+        app.accounts[1].tg_adapter.get_stream_document = AsyncMock(
+            return_value=document
+        )
         client = app.test_client()
-        headers = {"X-Account-Token": app.tg_adapter.account_token}
+        headers = {"X-Account-Token": app.accounts[1].tg_adapter.account_token}
 
         async with app.test_app():
-            response = await client.get("/api/stickers/message/42/7", headers=headers)
+            response = await client.get(
+                "/accounts/1/api/stickers/message/42/7", headers=headers
+            )
             payload = await response.get_json()
             artwork = await client.get(
-                f"/api/stickers/art/{pack}/{payload['items'][0]['id']}/display",
+                f"/accounts/1/api/stickers/art/{pack}/{payload['items'][0]['id']}/display",
                 headers=headers,
             )
 
@@ -98,17 +102,17 @@ class StickerThumbnails(unittest.IsolatedAsyncioTestCase):
         fake.packs[pack].creator = False
         app = fixture_app(fake)
         client = app.test_client()
-        headers = {"X-Account-Token": app.tg_adapter.account_token}
+        headers = {"X-Account-Token": app.accounts[1].tg_adapter.account_token}
 
         async with app.test_app():
-            listed = await client.get("/api/stickers/packs", headers=headers)
+            listed = await client.get("/accounts/1/api/stickers/packs", headers=headers)
             response = await client.get(
-                f"/api/stickers/pack/{fake.packs[pack].short_name}",
+                f"/accounts/1/api/stickers/pack/{fake.packs[pack].short_name}",
                 headers=headers,
             )
             payload = await response.get_json()
             operation = await client.post(
-                "/api/stickers/operations",
+                "/accounts/1/api/stickers/operations",
                 json={"kind": "install", "source": str(pack)},
                 headers={
                     **headers,
@@ -116,7 +120,7 @@ class StickerThumbnails(unittest.IsolatedAsyncioTestCase):
                 },
             )
             operation_id = (await operation.get_json())["id"]
-            await app.tg_adapter.stickers.operation(operation_id).task
+            await app.accounts[1].tg_adapter.stickers.operation(operation_id).task
 
         self.assertEqual(await listed.get_json(), [])
         self.assertEqual(response.status_code, 200, payload)
@@ -156,10 +160,10 @@ class StickerThumbnails(unittest.IsolatedAsyncioTestCase):
         first, second = fake.grouped[pack][:2]
         app = fixture_app(fake)
         client = app.test_client()
-        headers = {"X-Account-Token": app.tg_adapter.account_token}
-        items = f"/api/stickers/items/{pack}"
+        headers = {"X-Account-Token": app.accounts[1].tg_adapter.account_token}
+        items = f"/accounts/1/api/stickers/items/{pack}"
         async with app.test_app(), asyncio.timeout(5):
-            await client.get("/api/stickers/packs", headers=headers)
+            await client.get("/accounts/1/api/stickers/packs", headers=headers)
             cold = await client.get(items, headers=headers)
             warm = await client.get(items, headers=headers)
             self.assertEqual(await warm.get_json(), await cold.get_json())
@@ -167,7 +171,7 @@ class StickerThumbnails(unittest.IsolatedAsyncioTestCase):
 
             fake.docs[first].file_reference = b"renewed"
             artwork = await client.get(
-                f"/api/stickers/art/{pack}/{first}/display", headers=headers
+                f"/accounts/1/api/stickers/art/{pack}/{first}/display", headers=headers
             )
             self.assertEqual(await artwork.get_data(), fake.thumbs[first])
             self.assertEqual(hashes, [0, 42, 0])
@@ -183,7 +187,7 @@ class StickerThumbnails(unittest.IsolatedAsyncioTestCase):
                 await validating.wait()
                 fake.grouped[pack].insert(0, fake.grouped[pack].pop())
                 fake.packs[pack].hash = 44
-                await client.get("/api/stickers/packs", headers=headers)
+                await client.get("/accounts/1/api/stickers/packs", headers=headers)
             finally:
                 release.set()
                 latest = await pending
@@ -221,9 +225,9 @@ class StickerThumbnails(unittest.IsolatedAsyncioTestCase):
         doc = fake.grouped[pack][0]
         app = fixture_app(fake)
         client = app.test_client()
-        catalog = app.tg_adapter.stickers._catalog
-        headers = {"X-Account-Token": app.tg_adapter.account_token}
-        items = f"/api/stickers/items/{pack}"
+        catalog = app.accounts[1].tg_adapter.stickers._catalog
+        headers = {"X-Account-Token": app.accounts[1].tg_adapter.account_token}
+        items = f"/accounts/1/api/stickers/items/{pack}"
         original = catalog._load_shared
         validations = 0
 
@@ -237,7 +241,7 @@ class StickerThumbnails(unittest.IsolatedAsyncioTestCase):
 
         catalog._load_shared = note_join
         async with app.test_app(), asyncio.timeout(5), asyncio.TaskGroup() as tasks:
-            await client.get("/api/stickers/packs", headers=headers)
+            await client.get("/accounts/1/api/stickers/packs", headers=headers)
             cold = await client.get(items, headers=headers)
             first = tasks.create_task(client.get(items, headers=headers))
             await blocked.wait()
@@ -246,7 +250,8 @@ class StickerThumbnails(unittest.IsolatedAsyncioTestCase):
                 await other_joined.wait()
                 fake.docs[doc].file_reference = b"renewed"
                 artwork = await client.get(
-                    f"/api/stickers/art/{pack}/{doc}/display", headers=headers
+                    f"/accounts/1/api/stickers/art/{pack}/{doc}/display",
+                    headers=headers,
                 )
                 self.assertEqual(await artwork.get_data(), fake.thumbs[doc])
                 self.assertEqual(hashes, [0, 42, 0])
@@ -278,7 +283,7 @@ class StickerThumbnails(unittest.IsolatedAsyncioTestCase):
         pack, *others = fake.installed
         fake.packs[pack].hash = 42
         app = fixture_app(fake)
-        catalog = app.tg_adapter.stickers._catalog
+        catalog = app.accounts[1].tg_adapter.stickers._catalog
         async with app.test_app(), asyncio.timeout(5), asyncio.TaskGroup() as tasks:
             await catalog.summaries()
             cold = await catalog.items(str(pack))
@@ -314,11 +319,11 @@ class StickerThumbnails(unittest.IsolatedAsyncioTestCase):
         fake.packs[pack].hash = 42
         app = fixture_app(fake)
         client = app.test_client()
-        catalog = app.tg_adapter.stickers._catalog
-        headers = {"X-Account-Token": app.tg_adapter.account_token}
-        path = f"/api/stickers/items/{pack}"
+        catalog = app.accounts[1].tg_adapter.stickers._catalog
+        headers = {"X-Account-Token": app.accounts[1].tg_adapter.account_token}
+        path = f"/accounts/1/api/stickers/items/{pack}"
         async with app.test_app(), asyncio.timeout(5), asyncio.TaskGroup() as tasks:
-            await client.get("/api/stickers/packs", headers=headers)
+            await client.get("/accounts/1/api/stickers/packs", headers=headers)
             await client.get(path, headers=headers)
             refreshing = True
             full = tasks.create_task(catalog.load(str(pack)))
@@ -342,12 +347,12 @@ class StickerThumbnails(unittest.IsolatedAsyncioTestCase):
         doc = fake.grouped[pack][0]
         app = fixture_app(fake)
         client = app.test_client()
-        headers = {"X-Account-Token": app.tg_adapter.account_token}
+        headers = {"X-Account-Token": app.accounts[1].tg_adapter.account_token}
         async with app.test_app():
-            await client.get("/api/stickers/packs", headers=headers)
+            await client.get("/accounts/1/api/stickers/packs", headers=headers)
             for mode, artwork in (("full", fake.full), ("thumb", fake.thumbs)):
                 with self.subTest(mode=mode):
-                    path = f"/api/stickers/art/{pack}/{doc}/{mode}"
+                    path = f"/accounts/1/api/stickers/art/{pack}/{doc}/{mode}"
                     original = artwork[doc]
                     artwork[doc] = original[:-10]
                     partial = await client.get(path, headers=headers)
@@ -387,8 +392,8 @@ class StickerThumbnails(unittest.IsolatedAsyncioTestCase):
         fake.favorites = [doc_id]
         app = fixture_app(fake)
         client = app.test_client()
-        headers = {"X-Account-Token": app.tg_adapter.account_token}
-        media = app.tg_adapter.stickers._media
+        headers = {"X-Account-Token": app.accounts[1].tg_adapter.account_token}
+        media = app.accounts[1].tg_adapter.stickers._media
         transfer = media.transfer
 
         async def note_join(source, doc, mode):
@@ -398,14 +403,17 @@ class StickerThumbnails(unittest.IsolatedAsyncioTestCase):
 
         async def get_artwork(source):
             return await client.get(
-                f"/api/stickers/art/{source}/{doc_id}/display", headers=headers
+                f"/accounts/1/api/stickers/art/{source}/{doc_id}/display",
+                headers=headers,
             )
 
         media.transfer = note_join
         async with app.test_app(), asyncio.timeout(5), asyncio.TaskGroup() as tasks:
-            await client.get("/api/stickers/packs", headers=headers)
-            await client.get(f"/api/stickers/items/{pack}", headers=headers)
-            await client.get("/api/stickers/items/favorites", headers=headers)
+            await client.get("/accounts/1/api/stickers/packs", headers=headers)
+            await client.get(f"/accounts/1/api/stickers/items/{pack}", headers=headers)
+            await client.get(
+                "/accounts/1/api/stickers/items/favorites", headers=headers
+            )
             fake.pack_read_unavailable = True
             favorite = tasks.create_task(get_artwork("favorites"))
             try:
@@ -428,16 +436,18 @@ class StickerThumbnails(unittest.IsolatedAsyncioTestCase):
         first, second = fake.grouped[pack][:2]
         app = fixture_app(fake)
         client = app.test_client()
-        headers = {"X-Account-Token": app.tg_adapter.account_token}
-        packs = "/api/stickers/packs"
-        cover = f"/api/stickers/art/{pack}/display"
+        headers = {"X-Account-Token": app.accounts[1].tg_adapter.account_token}
+        packs = "/accounts/1/api/stickers/packs"
+        cover = f"/accounts/1/api/stickers/art/{pack}/display"
 
         async with app.test_app():
             await client.get(packs, headers=headers)
             initial = await client.get(cover, headers=headers)
             self.assertEqual(await initial.get_data(), fake.thumbs[first])
             for other in others:
-                await client.get(f"/api/stickers/items/{other}", headers=headers)
+                await client.get(
+                    f"/accounts/1/api/stickers/items/{other}", headers=headers
+                )
             fake.counts.clear()
 
             await client.get(packs, headers=headers)
@@ -474,32 +484,32 @@ class StickerThumbnails(unittest.IsolatedAsyncioTestCase):
         fake.docs[second].size = len(fake.full[second])
         app = fixture_app(fake)
         client = app.test_client()
-        headers = {"X-Account-Token": app.tg_adapter.account_token}
-        cover_path = f"/api/stickers/art/{pack}/display"
+        headers = {"X-Account-Token": app.accounts[1].tg_adapter.account_token}
+        cover_path = f"/accounts/1/api/stickers/art/{pack}/display"
 
         async def get_art(ref, mode="display"):
             response = await client.get(
-                f"/api/stickers/art/{ref}/{mode}", headers=headers
+                f"/accounts/1/api/stickers/art/{ref}/{mode}", headers=headers
             )
             self.assertEqual(response.status_code, 200)
             self.assertEqual(response.mimetype, "image/webp")
             self.assertEqual(response.headers["Cache-Control"], "private, no-cache")
             self.assertIn("X-Account-Token", response.vary)
             checked = await client.get(
-                f"/api/stickers/art/{ref}/{mode}",
+                f"/accounts/1/api/stickers/art/{ref}/{mode}",
                 headers={**headers, "If-None-Match": response.headers["ETag"]},
             )
             self.assertEqual(checked.status_code, 304)
             self.assertEqual(await checked.get_data(), b"")
             denied = await client.get(
-                f"/api/stickers/art/{ref}/{mode}",
+                f"/accounts/1/api/stickers/art/{ref}/{mode}",
                 headers={"If-None-Match": response.headers["ETag"]},
             )
             self.assertEqual(denied.status_code, 409)
             return await response.get_data()
 
         async with app.test_app():
-            await client.get("/api/stickers/packs", headers=headers)
+            await client.get("/accounts/1/api/stickers/packs", headers=headers)
             self.assertEqual((await client.get(cover_path)).status_code, 409)
             cover, first_still, second_still, original = await asyncio.gather(
                 get_art(pack),
@@ -514,7 +524,7 @@ class StickerThumbnails(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((image.format, image.size), ("WEBP", (192, 192)))
             self.assertEqual(await get_art(f"{pack}/{second}"), second_still)
             missing = await client.get(
-                f"/api/stickers/art/{empty}/display", headers=headers
+                f"/accounts/1/api/stickers/art/{empty}/display", headers=headers
             )
             self.assertEqual(missing.status_code, 404)
             self.assertEqual(fake.counts["thumbnail"], 1)
@@ -522,7 +532,7 @@ class StickerThumbnails(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(fake.counts["GetStickerSetRequest"], 2)
             # A pack edit invalidates the cached order, not the immutable artwork.
             fake.grouped[pack].remove(first)
-            await client.get("/api/stickers/packs", headers=headers)
+            await client.get("/accounts/1/api/stickers/packs", headers=headers)
             self.assertEqual(await get_art(pack), second_still)
             self.assertEqual(fake.counts["original"], 1)
 
@@ -544,9 +554,9 @@ class StickerThumbnails(unittest.IsolatedAsyncioTestCase):
         fake.docs[second].thumbs[0].size = len(fake.thumbs[second])
         app = fixture_app(fake)
         client = app.test_client()
-        headers = {"X-Account-Token": app.tg_adapter.account_token}
+        headers = {"X-Account-Token": app.accounts[1].tg_adapter.account_token}
         async with app.test_app():
-            await client.get("/api/stickers/packs", headers=headers)
+            await client.get("/accounts/1/api/stickers/packs", headers=headers)
             for doc_id, expected in (
                 (first, fake.thumbs[first]),
                 (second, fake.full[second]),
@@ -554,7 +564,7 @@ class StickerThumbnails(unittest.IsolatedAsyncioTestCase):
             ):
                 with self.subTest(doc_id=doc_id):
                     response = await client.get(
-                        f"/api/stickers/art/{pack}/{doc_id}/display",
+                        f"/accounts/1/api/stickers/art/{pack}/{doc_id}/display",
                         headers=headers,
                     )
                     self.assertEqual(response.status_code, 200)
@@ -565,8 +575,8 @@ class StickerThumbnails(unittest.IsolatedAsyncioTestCase):
         (pack,) = fake.installed
         app = fixture_app(fake)
         client = app.test_client()
-        workspace = app.tg_adapter.stickers
-        headers = {"X-Account-Token": app.tg_adapter.account_token}
+        workspace = app.accounts[1].tg_adapter.stickers
+        headers = {"X-Account-Token": app.accounts[1].tg_adapter.account_token}
         remember = workspace._catalog.remember
 
         def retire_on_completion(source, result, *, revision=None):
@@ -574,9 +584,11 @@ class StickerThumbnails(unittest.IsolatedAsyncioTestCase):
             asyncio.get_running_loop().call_soon(workspace.retire)
 
         async with app.test_app():
-            await client.get("/api/stickers/packs", headers=headers)
+            await client.get("/accounts/1/api/stickers/packs", headers=headers)
             workspace._catalog.remember = retire_on_completion
-            response = await client.get(f"/api/stickers/items/{pack}", headers=headers)
+            response = await client.get(
+                f"/accounts/1/api/stickers/items/{pack}", headers=headers
+            )
             self.assertEqual(response.status_code, 409)
 
     async def test_items_returns_account_conflict_if_shared_load_never_starts(self):
@@ -584,8 +596,8 @@ class StickerThumbnails(unittest.IsolatedAsyncioTestCase):
         (pack,) = fake.installed
         app = fixture_app(fake)
         client = app.test_client()
-        workspace = app.tg_adapter.stickers
-        headers = {"X-Account-Token": app.tg_adapter.account_token}
+        workspace = app.accounts[1].tg_adapter.stickers
+        headers = {"X-Account-Token": app.accounts[1].tg_adapter.account_token}
         load = workspace._catalog._load_shared
 
         async def retire_before_load(source):
@@ -593,9 +605,11 @@ class StickerThumbnails(unittest.IsolatedAsyncioTestCase):
             return await load(source)
 
         async with app.test_app(), asyncio.timeout(2):
-            await client.get("/api/stickers/packs", headers=headers)
+            await client.get("/accounts/1/api/stickers/packs", headers=headers)
             workspace._catalog._load_shared = retire_before_load
-            response = await client.get(f"/api/stickers/items/{pack}", headers=headers)
+            response = await client.get(
+                f"/accounts/1/api/stickers/items/{pack}", headers=headers
+            )
             self.assertEqual(response.status_code, 409)
 
     async def test_account_change_during_cover_download_returns_conflict(self):
@@ -610,12 +624,14 @@ class StickerThumbnails(unittest.IsolatedAsyncioTestCase):
         (pack,) = fake.installed
         app = fixture_app(fake)
         client = app.test_client()
-        workspace = app.tg_adapter.stickers
-        headers = {"X-Account-Token": app.tg_adapter.account_token}
+        workspace = app.accounts[1].tg_adapter.stickers
+        headers = {"X-Account-Token": app.accounts[1].tg_adapter.account_token}
         async with app.test_app(), asyncio.timeout(2):
-            await client.get("/api/stickers/packs", headers=headers)
+            await client.get("/accounts/1/api/stickers/packs", headers=headers)
             request = asyncio.create_task(
-                client.get(f"/api/stickers/art/{pack}/display", headers=headers)
+                client.get(
+                    f"/accounts/1/api/stickers/art/{pack}/display", headers=headers
+                )
             )
             await started.wait()
             workspace.retire()
@@ -654,9 +670,9 @@ class StickerThumbnails(unittest.IsolatedAsyncioTestCase):
         first, second = fake.grouped[pack][:2]
         app = fixture_app(fake)
         client = app.test_client()
-        headers = {"X-Account-Token": app.tg_adapter.account_token}
-        packs = "/api/stickers/packs"
-        cover = f"/api/stickers/art/{pack}/display"
+        headers = {"X-Account-Token": app.accounts[1].tg_adapter.account_token}
+        packs = "/accounts/1/api/stickers/packs"
+        cover = f"/accounts/1/api/stickers/art/{pack}/display"
         async with app.test_app(), asyncio.timeout(5), asyncio.TaskGroup() as tasks:
             await client.get(packs, headers=headers)
             pending_cover = tasks.create_task(client.get(cover, headers=headers))
@@ -693,10 +709,10 @@ class StickerThumbnails(unittest.IsolatedAsyncioTestCase):
         (pack,) = fake.installed
         app = fixture_app(fake)
         client = app.test_client()
-        headers = {"X-Account-Token": app.tg_adapter.account_token}
-        packs = "/api/stickers/packs"
-        items = f"/api/stickers/items/{pack}"
-        cover = f"/api/stickers/art/{pack}/display"
+        headers = {"X-Account-Token": app.accounts[1].tg_adapter.account_token}
+        packs = "/accounts/1/api/stickers/packs"
+        items = f"/accounts/1/api/stickers/items/{pack}"
+        cover = f"/accounts/1/api/stickers/art/{pack}/display"
         async with app.test_app(), asyncio.timeout(5):
             await client.get(packs, headers=headers)
             delay_summary = True
@@ -751,10 +767,10 @@ class StickerThumbnails(unittest.IsolatedAsyncioTestCase):
         fake = DelayedTelegram(count=2)
         app = fixture_app(fake)
         client = app.test_client()
-        headers = {"X-Account-Token": app.tg_adapter.account_token}
+        headers = {"X-Account-Token": app.accounts[1].tg_adapter.account_token}
         removed, retained = fake.recent
-        art_path = f"/api/stickers/art/recent/{removed}/display"
-        list_path = "/api/stickers/items/recent"
+        art_path = f"/accounts/1/api/stickers/art/recent/{removed}/display"
+        list_path = "/accounts/1/api/stickers/items/recent"
         async with app.test_app():
             old = asyncio.create_task(
                 client.get(art_path if artwork else list_path, headers=headers)
@@ -799,15 +815,15 @@ class StickerThumbnails(unittest.IsolatedAsyncioTestCase):
         removed = fake.grouped[pack][0]
         app = fixture_app(fake)
         client = app.test_client()
-        headers = {"X-Account-Token": app.tg_adapter.account_token}
-        packs = "/api/stickers/packs"
-        cover = f"/api/stickers/art/{pack}/display"
+        headers = {"X-Account-Token": app.accounts[1].tg_adapter.account_token}
+        packs = "/accounts/1/api/stickers/packs"
+        cover = f"/accounts/1/api/stickers/art/{pack}/display"
         async with app.test_app(), asyncio.timeout(5):
             self.assertEqual(
                 (await client.get(packs, headers=headers)).status_code, 200
             )
             old = asyncio.create_task(
-                app.tg_adapter.stickers._catalog.load(str(pack))
+                app.accounts[1].tg_adapter.stickers._catalog.load(str(pack))
                 if direct
                 else client.get(cover, headers=headers)
             )
@@ -822,7 +838,9 @@ class StickerThumbnails(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(summary["count"], 100 if rename else 99)
                 if rename:
                     self.assertEqual(summary["name"], "Renamed pack")
-                items = await client.get(f"/api/stickers/items/{pack}", headers=headers)
+                items = await client.get(
+                    f"/accounts/1/api/stickers/items/{pack}", headers=headers
+                )
                 self.assertEqual(
                     [item["id"] for item in await items.get_json()],
                     list(map(str, fake.grouped[pack])),
@@ -841,7 +859,7 @@ class StickerThumbnails(unittest.IsolatedAsyncioTestCase):
             first = fake.grouped[pack][0]
             self.assertEqual(await current.get_data(), fake.thumbs[first])
             if rename:
-                catalog = app.tg_adapter.stickers._catalog
+                catalog = app.accounts[1].tg_adapter.stickers._catalog
                 self.assertEqual(catalog.known_pack(str(pack)).title, "Renamed pack")
 
 
@@ -854,7 +872,7 @@ class StickerFollowUps(unittest.IsolatedAsyncioTestCase):
     async def check_install_retry(self, ambiguous):
         fake = FakeTelegram(count=3)
         app = fixture_app(fake)
-        workspace = app.tg_adapter.stickers
+        workspace = app.accounts[1].tg_adapter.stickers
         source = fake.installed[0]
         fake.grouped[source] = fake.grouped[source][:1]
         client = app.test_client()
@@ -862,7 +880,7 @@ class StickerFollowUps(unittest.IsolatedAsyncioTestCase):
             "X-Account-Token": workspace.token,
             "X-Requested-With": "XMLHttpRequest",
         }
-        base = "/api/stickers/operations"
+        base = "/accounts/1/api/stickers/operations"
 
         async def start(path, body):
             response = await client.post(path, json=body, headers=headers)
@@ -878,7 +896,7 @@ class StickerFollowUps(unittest.IsolatedAsyncioTestCase):
             ).get_json()
 
         async with app.test_app():
-            await client.get("/api/stickers/packs", headers=headers)
+            await client.get("/accounts/1/api/stickers/packs", headers=headers)
             copy = await start(
                 base,
                 dict(

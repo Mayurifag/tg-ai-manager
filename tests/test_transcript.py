@@ -7,11 +7,12 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 from quart import request
-from telethon import types
+from telethon import events, types
 
 from src.adapters.telegram.event_handlers import EventHandlers
 from src.adapters.telegram.media import MediaManager
 from src.adapters.telegram.message_parser import MessageParser
+from src.adapters.telegram.write_ops import MessageSendResult, WriteOps
 from src.application.interactors import ChatInteractor
 from src.domain.models import (
     Chat,
@@ -22,7 +23,9 @@ from src.domain.models import (
     Reaction,
     SystemEvent,
 )
+from src.infrastructure.telegram_queue import TelegramWriteQueue
 from src.web import create_app
+from src.web.events import EventBroadcaster
 
 
 class TranscriptStream(unittest.IsolatedAsyncioTestCase):
@@ -33,7 +36,7 @@ class TranscriptStream(unittest.IsolatedAsyncioTestCase):
         self.app = app = create_app()
         app.before_serving_funcs.clear()
         app.after_serving_funcs.clear()
-        app.tg_adapter = SimpleNamespace(
+        self.adapter = SimpleNamespace(
             _retired=False,
             account_token="fixture",
             display_name="Fixture User",
@@ -42,11 +45,16 @@ class TranscriptStream(unittest.IsolatedAsyncioTestCase):
             get_chat=self.get_chat,
             get_messages=self.get_messages,
             get_message_context=AsyncMock(),
-            send_message=AsyncMock(),
+            queue_message=AsyncMock(side_effect=self.confirm_send),
         )
-        app.chat_interactor = ChatInteractor(app.tg_adapter, None)
-        app.rule_service = SimpleNamespace(get_effective_rules=self.empty)
         app.user_repo = SimpleNamespace(get_user=self.empty)
+        self.account = app.accounts[1] = SimpleNamespace(
+            account_id=1,
+            tg_adapter=self.adapter,
+            chat_interactor=ChatInteractor(self.adapter, None),
+            rule_service=SimpleNamespace(get_effective_rules=self.empty),
+            events=EventBroadcaster(prefix="/accounts/1"),
+        )
 
     @staticmethod
     def message(msg_id, text):
@@ -55,6 +63,12 @@ class TranscriptStream(unittest.IsolatedAsyncioTestCase):
     @staticmethod
     async def empty(*args):
         return {}
+
+    @staticmethod
+    async def confirm_send(*args, **kwargs):
+        completion = asyncio.get_running_loop().create_future()
+        completion.set_result(MessageSendResult())
+        return completion
 
     async def get_chat(self, chat_id):
         return Chat(chat_id, "Fixture", 0, self.chat_type)
@@ -75,11 +89,13 @@ class TranscriptStream(unittest.IsolatedAsyncioTestCase):
             message_model=message,
         )
         async with self.app.app_context():
-            await self.app.chat_interactor.handle_event(event)
-            await self.app.events.broadcast(event)
+            await self.account.chat_interactor.handle_event(event)
+            await self.account.events.broadcast(event)
 
     async def open_transcript(self, client, topic_id=None):
-        url = "/chat/42" if topic_id is None else f"/chat/42/topic/{topic_id}"
+        url = "/accounts/1/chat/42"
+        if topic_id is not None:
+            url += f"/topic/{topic_id}"
         page = await client.get(url)
         html = await page.get_data(as_text=True)
         self.assertEqual(page.status_code, 200, html)
@@ -88,7 +104,7 @@ class TranscriptStream(unittest.IsolatedAsyncioTestCase):
         snapshot = re.search(r'snapshot: "([^"]+)"', html).group(1)
         topic = "" if topic_id is None else f"&topic_id={topic_id}"
         return client.request(
-            f"/api/events/stream?chat_id=42{topic}&snapshot={snapshot}&account=fixture",
+            f"/accounts/1/api/events/stream?chat_id=42{topic}&snapshot={snapshot}&account=fixture",
             headers={"Accept": "text/event-stream"},
         )
 
@@ -99,66 +115,130 @@ class TranscriptStream(unittest.IsolatedAsyncioTestCase):
             "X-Account-Token": "fixture",
         }
 
-    async def test_topic_reply_queues_the_selected_message(self):
+    async def test_topic_reply_confirms_the_selected_message(self):
         self.chat_type = ChatType.FORUM
-        self.app.tg_adapter.get_message_context.return_value = MessageContext(
+        self.adapter.get_message_context.return_value = MessageContext(
             self.messages[0], 7, True
         )
         async with self.app.test_app():
             response = await self.app.test_client().post(
-                "/api/chat/42/messages",
+                "/accounts/1/api/chat/42/messages",
                 headers=self.mutation_headers(),
                 json={"text": "A reply", "topic_id": 7, "reply_to": 1},
             )
 
-        self.assertEqual(response.status_code, 202)
-        self.app.tg_adapter.send_message.assert_awaited_once_with(
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(await response.get_json(), {"status": "sent"})
+        self.adapter.queue_message.assert_awaited_once_with(
             42, "A reply", 7, 1, comment=False
         )
 
     async def test_channel_comment_uses_a_linked_discussion_target(self):
         self.chat_type = ChatType.CHANNEL
         self.messages[0].can_comment = True
-        self.app.tg_adapter.get_message_context.return_value = MessageContext(
+        self.adapter.get_message_context.return_value = MessageContext(
             self.messages[0], None, True
         )
         async with self.app.test_app():
             client = self.app.test_client()
-            page = await client.get("/chat/42")
+            page = await client.get("/accounts/1/chat/42")
             response = await client.post(
-                "/api/chat/42/messages",
+                "/accounts/1/api/chat/42/messages",
                 headers=self.mutation_headers(),
                 json={"text": "A comment", "reply_to": 1},
             )
 
         html = await page.get_data(as_text=True)
-        self.assertEqual(response.status_code, 202)
+        self.assertEqual(response.status_code, 200)
         self.assertIn('data-channel="true"', html)
         self.assertIn('data-comment-id="1"', html)
         self.assertIn("Select a post to comment on", html)
-        self.app.tg_adapter.send_message.assert_awaited_once_with(
+        self.adapter.queue_message.assert_awaited_once_with(
             42, "A comment", None, 1, comment=True
         )
 
     async def test_topic_reply_rejects_a_target_from_another_topic(self):
         self.chat_type = ChatType.FORUM
-        self.app.tg_adapter.get_message_context.return_value = MessageContext(
+        self.adapter.get_message_context.return_value = MessageContext(
             self.messages[0], 8, True
         )
         async with self.app.test_app():
             response = await self.app.test_client().post(
-                "/api/chat/42/messages",
+                "/accounts/1/api/chat/42/messages",
                 headers=self.mutation_headers(),
                 json={"text": "Wrong topic", "topic_id": 7, "reply_to": 1},
             )
 
         self.assertEqual(response.status_code, 409)
-        self.app.tg_adapter.send_message.assert_not_awaited()
+        self.adapter.queue_message.assert_not_awaited()
+
+    async def test_send_awaits_confirmation_without_holding_account_lock(self):
+        submitted = asyncio.Event()
+        completion = asyncio.get_running_loop().create_future()
+
+        async def enqueue(*args, **kwargs):
+            submitted.set()
+            return completion
+
+        self.adapter.queue_message.side_effect = enqueue
+        async with (
+            self.app.test_app(),
+            asyncio.timeout(3),
+            asyncio.TaskGroup() as tasks,
+        ):
+            response = tasks.create_task(
+                self.app.test_client().post(
+                    "/accounts/1/api/chat/42/messages",
+                    headers=self.mutation_headers(),
+                    json={"text": "Draft"},
+                )
+            )
+            await submitted.wait()
+            self.assertFalse(response.done())
+            async with self.app.login_lock:
+                completion.set_result(
+                    MessageSendResult("Telegram rejected the message.")
+                )
+        self.assertEqual(response.result().status_code, 422)
+        self.assertEqual((await response.result().get_json())["code"], "not_sent")
+
+    async def test_send_deadline_does_not_dispatch_a_message_still_waiting_in_queue(
+        self,
+    ):
+        release_worker, drained = asyncio.Event(), asyncio.Event()
+        transport = SimpleNamespace(
+            get_input_entity=AsyncMock(return_value=types.InputPeerChat(42)),
+            send_message=AsyncMock(),
+        )
+        queue = TelegramWriteQueue()
+        self.addAsyncCleanup(queue.stop)
+        await queue.start()
+        await queue.enqueue(release_worker.wait)
+        self.adapter.queue_message = WriteOps(
+            transport, None, queue, None
+        ).queue_message
+
+        async def finish():
+            drained.set()
+
+        async with self.app.test_app(), asyncio.timeout(3):
+            with patch("src.web.routes.chat.SEND_CONFIRMATION_TIMEOUT", 0.01):
+                response = await self.app.test_client().post(
+                    "/accounts/1/api/chat/42/messages",
+                    headers=self.mutation_headers(),
+                    json={"text": "Draft"},
+                )
+            self.assertEqual(response.status_code, 504)
+            self.assertEqual((await response.get_json())["code"], "delivery_unknown")
+            await queue.enqueue(finish)
+            release_worker.set()
+            await drained.wait()
+        transport.send_message.assert_not_awaited()
 
     async def test_topic_catches_up_once_then_delivers_live_events(self):
         @self.app.context_processor
         async def during_render():
-            if request.path == "/api/events/stream":
+            if request.path == "/accounts/1/api/events/stream":
                 await self.publish(3, "During snapshot render", topic_id=7)
             return {}
 
@@ -199,7 +279,7 @@ class TranscriptStream(unittest.IsolatedAsyncioTestCase):
         self.messages = [video]
         async with self.app.test_app():
             client = self.app.test_client()
-            page = await client.get("/chat/42")
+            page = await client.get("/accounts/1/chat/42")
             adapter = SimpleNamespace(
                 download_media=AsyncMock(
                     return_value=MediaContent(
@@ -212,11 +292,11 @@ class TranscriptStream(unittest.IsolatedAsyncioTestCase):
                 "src.web.routes.media._get_tg_adapter",
                 return_value=adapter,
             ):
-                poster = await client.get("/media/42/2/poster")
+                poster = await client.get("/accounts/1/media/42/2/poster")
         html = await page.get_data(as_text=True)
         self.assertEqual(page.status_code, 200, html)
-        self.assertIn('poster="/media/42/2/poster"', html)
-        self.assertIn('src="/media/stream/42/2"', html)
+        self.assertIn('poster="/accounts/1/media/42/2/poster"', html)
+        self.assertIn('src="/accounts/1/media/stream/42/2"', html)
         self.assertEqual(poster.status_code, 200)
         self.assertEqual(poster.mimetype, "image/jpeg")
         self.assertEqual(await poster.get_data(), b"\xff\xd8poster\xff\xd9")
@@ -233,7 +313,7 @@ class TranscriptStream(unittest.IsolatedAsyncioTestCase):
         self.messages = [sticker]
 
         async with self.app.test_app():
-            page = await self.app.test_client().get("/chat/42")
+            page = await self.app.test_client().get("/accounts/1/chat/42")
 
         html = await page.get_data(as_text=True)
         self.assertEqual(page.status_code, 200, html)
@@ -248,7 +328,7 @@ class TranscriptStream(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIn(
             'class="custom-emoji" '
-            'data-media-src="/media/custom_emoji/5217979398820499845" alt="⭐"',
+            'data-media-src="/accounts/1/media/custom_emoji/5217979398820499845" alt="⭐"',
             html,
         )
 
@@ -325,17 +405,24 @@ class TranscriptStream(unittest.IsolatedAsyncioTestCase):
             _cache_message_chat=Mock(), _parse_message=AsyncMock(return_value=older)
         )
         handlers = EventHandlers(None, parser, Mock(), self.empty)
-        handlers.add_event_listener(self.app.events.broadcast)
+        handlers.event_sink = self.account.events.broadcast
+        telegram = Mock()
+        handlers.register_handlers(telegram)
+        on_edit = next(
+            call.args[0]
+            for call in telegram.add_event_handler.call_args_list
+            if len(call.args) == 2 and isinstance(call.args[1], events.MessageEdited)
+        )
         async with self.app.test_app():
-            page = await self.app.test_client().get("/chat/42")
+            page = await self.app.test_client().get("/accounts/1/chat/42")
             self.assertEqual(page.status_code, 200)
             self.assertIn(
                 f'data-edit-date="{current.edit_date.isoformat()}"',
                 await page.get_data(as_text=True),
             )
-            client = self.app.events.subscribe(42)
+            client = self.account.events.subscribe(42)
             async with self.app.app_context():
-                await handlers._handle_edited_message(
+                await on_edit(
                     SimpleNamespace(
                         original_update=original,
                         message=original.message,

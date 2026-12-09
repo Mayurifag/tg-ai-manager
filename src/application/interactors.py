@@ -10,6 +10,7 @@ from weakref import WeakValueDictionary
 
 from src.adapters.telegram.client import TelethonAdapter
 from src.adapters.valkey_repo import ValkeyActionRepository
+from src.application.chat_snapshots import ChatSnapshotExpired, ChatSnapshots
 from src.domain.errors import AccountChanged, TelegramUnavailable
 from src.domain.models import (
     ActionLog,
@@ -27,8 +28,6 @@ from src.infrastructure.tasks import raise_if_task_stopped, run_media_prefetch
 
 CHAT_PAGE_SIZE = 20
 MAX_CHAT_PAGE_SIZE = 200
-CHAT_SNAPSHOT_TTL = 60 * 60
-MAX_CHAT_SNAPSHOTS = 8
 CHAT_LIST_TTL = 60
 MESSAGE_CACHE_TTL = 300
 EMPTY_CACHE_TTL = 5
@@ -80,10 +79,6 @@ class ChatPage:
     stale: bool = False
 
 
-class ChatSnapshotExpired(Exception):
-    pass
-
-
 class ChatInteractor:
     def __init__(
         self,
@@ -92,9 +87,7 @@ class ChatInteractor:
     ):
         self.repository = repository
         self.action_repo = action_repo
-        self._chat_snapshots: OrderedDict[str, tuple[float, List[Chat], int]] = (
-            OrderedDict()
-        )
+        self._chat_snapshots = ChatSnapshots[tuple[List[Chat], int]]()
         self._chat_list: Optional[tuple[float, List[Chat]]] = None
         self._chat_list_revision = 0
         self._chat_list_scan_revision = 0
@@ -150,8 +143,11 @@ class ChatInteractor:
         self._chat_list_revision += 1
 
     def is_chat_snapshot_current(self, token: str) -> bool:
-        snapshot = self._chat_snapshots.get(token)
-        return snapshot is not None and snapshot[2] == self._chat_list_revision
+        try:
+            _, revision = self._chat_snapshots.get(token)
+        except ChatSnapshotExpired:
+            return False
+        return revision == self._chat_list_revision
 
     def transcript_revision(self, chat_id: int, topic_id: Optional[int]) -> str:
         epoch, version = self._message_version(chat_id)
@@ -198,11 +194,6 @@ class ChatInteractor:
         raise_if_task_stopped()
         if check_current is not None:
             check_current()
-        now = time.monotonic()
-        for key, (last_used, _, _) in list(self._chat_snapshots.items()):
-            if now - last_used >= CHAT_SNAPSHOT_TTL:
-                del self._chat_snapshots[key]
-
         stale = False
         if snapshot is None:
             preview = self.navigation_preview() if navigation and not refresh else None
@@ -220,18 +211,10 @@ class ChatInteractor:
             # Telegram already orders pinned and recent chats; a stable sort
             # preserves that order within the unread and read groups.
             chats = sorted(chats, key=lambda chat: chat.unread_count <= 0)
-            revision = self._chat_list_scan_revision
-            snapshot = secrets.token_urlsafe(18)
-            while len(self._chat_snapshots) >= MAX_CHAT_SNAPSHOTS:
-                self._chat_snapshots.popitem(last=False)
+            snapshot = self._chat_snapshots.put((chats, self._chat_list_scan_revision))
         else:
-            cached = self._chat_snapshots.get(snapshot)
-            if cached is None:
-                raise ChatSnapshotExpired
-            _, chats, revision = cached
+            chats, _ = self._chat_snapshots.get(snapshot)
 
-        self._chat_snapshots[snapshot] = (time.monotonic(), chats, revision)
-        self._chat_snapshots.move_to_end(snapshot)
         end = offset + limit
         page_chats = chats[offset:end]
         if prefetch and not stale:

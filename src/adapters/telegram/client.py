@@ -97,8 +97,6 @@ class TelethonAdapter(ChatQueryOps, ForumOps, WriteOps, EventHandlers):
             media=self._media,
             get_topic_name_fn=self.get_topic_name,
             invalidate_topic_name_fn=self.invalidate_topic_name,
-            # Do not cache an event title after its shared lookup deadline.
-            get_topic_name_before_fn=self.get_topic_name,
         )
 
     @property

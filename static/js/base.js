@@ -165,6 +165,7 @@ let activeTooltipTarget = null;
 let currentLightboxIndex = -1;
 let lightboxItems = [];
 let lightboxReturnFocus = null;
+let restoreLightboxPhoto;
 
 function showTooltip(target, content) {
   activeTooltipTarget = target;
@@ -195,19 +196,38 @@ window.openLightbox = function (element) {
   currentLightboxIndex = lightboxItems.findIndex((item) => item.el === element);
   if (currentLightboxIndex === -1) return;
   lightboxReturnFocus = document.activeElement;
-  updateLightboxView();
   const lightbox = document.getElementById("lightbox");
   lightbox.showModal();
   lightbox.classList.add("active");
+  updateLightboxView();
   document.querySelector(".lightbox-close").focus();
 };
 
 function updateLightboxView() {
+  restoreLightboxPhoto?.();
   const item = lightboxItems[currentLightboxIndex];
   const img = document.getElementById("lightbox-img");
   const loader = document.getElementById("lightbox-loading");
   if (!item) return;
   img.style.display = "none";
+  if (
+    item.el.isConnected &&
+    item.el.getAttribute("src") === item.fullSrc &&
+    img.parentElement.moveBefore
+  ) {
+    const parent = item.el.parentElement;
+    const dialog = img.parentElement;
+    loader.style.display = "none";
+    img.onload = img.onerror = null;
+    img.removeAttribute("src");
+    dialog.moveBefore(item.el, img);
+    restoreLightboxPhoto = () => {
+      if (parent.isConnected) parent.moveBefore(item.el, null);
+      else item.el.remove();
+      restoreLightboxPhoto = null;
+    };
+    return;
+  }
   loader.style.display = "block";
   img.onload = () => {
     loader.style.display = "none";
@@ -236,6 +256,7 @@ window.closeLightbox = function () {
 };
 
 document.getElementById("lightbox").addEventListener("close", () => {
+  restoreLightboxPhoto?.();
   const lightbox = document.getElementById("lightbox");
   lightbox.classList.remove("active");
   const img = document.getElementById("lightbox-img");

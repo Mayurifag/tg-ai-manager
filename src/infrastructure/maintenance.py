@@ -42,7 +42,7 @@ async def _connect_saved_account(rule_service, adapter, session, shutdown_event)
         raise_if_task_stopped()
 
 
-async def job_telegram_recovery(rule_service, user_repo, shutdown_event, user_id=1):
+async def job_telegram_recovery(rule_service, user_repo, shutdown_event, user_id: int):
     """Reconnect promptly and reconcile approved scopes every 10 seconds.
 
     This is a safety net, not the primary update transport. Never infer read
@@ -118,7 +118,7 @@ async def job_background_maintenance(
     interactor,
     user_repo,
     shutdown_event,
-    user_id=1,
+    user_id: int,
 ):
     """Clean old logs and refresh premium status."""
 

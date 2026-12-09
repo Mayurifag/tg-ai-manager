@@ -13,7 +13,7 @@ from src.adapters.telegram.client import TelethonAdapter
 from src.adapters.valkey_repo import ValkeyActionRepository
 from src.ai.gemini import GeminiClassifier
 from src.domain.errors import AccountChanged
-from src.domain.models import ActionLog, ChatType, Message, SystemEvent
+from src.domain.models import ActionLog, Chat, ChatType, Message, SystemEvent
 from src.infrastructure.action_logging import record_action
 from src.infrastructure.logging import get_logger
 from src.infrastructure.tasks import (
@@ -21,7 +21,6 @@ from src.infrastructure.tasks import (
     run_with_task_deadline,
 )
 from src.rules.models import (
-    DEFAULT_AUTOREACT_EMOJI,
     ReactDecision,
     ReadDecision,
     Rule,
@@ -59,13 +58,11 @@ class RuleService:
         *,
         gemini_api_key: Optional[str] = None,
         gemini_model: Optional[str] = None,
-        user_id: int = 1,
     ):
         self.rule_repo = rule_repo
         self.action_repo = action_repo
         self.chat_repo = chat_repo
         self.user_repo = user_repo
-        self.user_id = user_id
         self.gemini_api_key = gemini_api_key
         self.gemini_model = gemini_model
         self._ai_classifier_factory = (
@@ -310,7 +307,7 @@ class RuleService:
                 snapshot,
                 event.chat_id,
                 event.topic_id,
-                decision.max_id,
+                msg.id,
                 reason=decision.reason,
                 chat_name=event.chat_name,
                 topic_name=event.topic_name,
@@ -353,7 +350,7 @@ class RuleService:
         if not user:
             return ReadDecision(False, "no_account")
         if any(rule.rule_type == RuleType.AUTOREAD for rule in rules):
-            return ReadDecision(True, "autoread_rule", max_id=msg.id)
+            return ReadDecision(True, "autoread_rule")
 
         # Outgoing messages are not unread incoming messages. Their presence at
         # the top of a dialog cannot authorize clearing an older unread message.
@@ -363,7 +360,7 @@ class RuleService:
         reason = await self._match_global_autoread(user, msg)
         raise_if_task_stopped()
         if reason:
-            return ReadDecision(True, reason, max_id=msg.id)
+            return ReadDecision(True, reason)
 
         reason = ""
         if (
@@ -377,7 +374,7 @@ class RuleService:
                 event, msg, snapshot, ai_policy_current=ai_policy_current
             )
         if reason:
-            return ReadDecision(True, reason, max_id=msg.id)
+            return ReadDecision(True, reason)
 
         return ReadDecision(False, "no_match_or_ai_unavailable")
 
@@ -391,7 +388,7 @@ class RuleService:
         check = check_current or raise_if_task_stopped
         check()
         try:
-            user = await self.user_repo.get_user(self.user_id)
+            user = await self.user_repo.get_user(self.rule_repo.user_id)
             check()
             rules = await self.rule_repo.get_by_chat_and_topic(chat_id, topic_id)
             check()
@@ -721,8 +718,8 @@ class RuleService:
         if not rule:
             return ReactDecision(False, reason="no_rule")
 
-        emoji = rule.config.get("emoji", DEFAULT_AUTOREACT_EMOJI)
-        target_users = rule.config.get("target_users") or []
+        emoji = rule.config["emoji"]
+        target_users = rule.config["target_users"]
 
         if target_users and message.sender_id not in target_users:
             return ReactDecision(False, reason="sender_mismatch")
@@ -747,265 +744,153 @@ class RuleService:
         ):
             raise AccountChanged()
 
-    async def run_startup_scan(self, adapter: Optional[TelethonAdapter] = None):
-        raise_if_task_stopped()
-        if adapter is None:
-            adapter = self.chat_repo
-        if self.chat_repo is not adapter or getattr(adapter, "_retired", False):
-            return
-        generation = self._account_generation
-        if not adapter.is_connected():
-            return
-
-        async def scan() -> None:
-            try:
-                await self._run_startup_scan(adapter, generation)
-            except AccountChanged:
-                return
-
-        await run_with_task_deadline(scan, None, name="startup_scan_run")
-
-    async def _run_startup_scan(
-        self, adapter: TelethonAdapter, generation: int
-    ) -> None:
-        def check() -> None:
-            self._ensure_account_current(adapter, generation)
-
+    async def run_startup_scan(self, adapter: TelethonAdapter) -> None:
         try:
-            check()
-            unread_chats = await adapter.get_all_unread_chats()
-            check()
-            total = len(unread_chats)
-            queued = 0
-
-            logger.info(
-                "startup_scan_started",
-                total_unread_chats=total,
-            )
-
-            for chat in unread_chats:
-                check()
-                try:
-                    if chat.unread_count == 0:
-                        continue
-
-                    if chat.type == ChatType.FORUM:
-                        topics = await adapter.get_unread_topics(chat.id)
-                        check()
-                        for topic in topics:
-                            check()
-                            snapshot = await self._read_snapshot(
-                                chat.id, topic.id, check_current=check
-                            )
-                            if any(
-                                rule.rule_type == RuleType.AUTOREAD
-                                for rule in snapshot[1]
-                            ):
-                                check()
-                                queued += await self._queue_automatic_read(
-                                    adapter,
-                                    generation,
-                                    snapshot,
-                                    chat.id,
-                                    topic.id,
-                                    topic.last_message_id,
-                                    reason="autoread_rule_startup",
-                                    chat_name=chat.name,
-                                    topic_name=topic.name,
-                                    link=f"/forum/{chat.id}",
-                                    action="startup_read",
-                                )
-                                check()
-                    else:
-                        snapshot = await self._read_snapshot(
-                            chat.id, None, check_current=check
-                        )
-                        user, rules = snapshot
-                        reason = ""
-                        max_id = chat.last_message_id
-                        if any(rule.rule_type == RuleType.AUTOREAD for rule in rules):
-                            reason = "autoread_rule_startup"
-                        elif (
-                            chat.unread_count == 1
-                            and user
-                            and (
-                                user.autoread_service_messages
-                                or user.autoread_polls
-                                or user.autoread_bots
-                                or user.autoread_regex
-                            )
-                        ):
-                            msg = chat.unread_message
-                            if msg is None:
-                                msgs = await adapter.get_messages(chat.id, limit=1)
-                                check()
-                                msg = msgs[0] if msgs else None
-                            if msg is not None and not msg.is_outgoing:
-                                reason = await self._match_global_autoread(user, msg)
-                                check()
-                                max_id = msg.id
-                        if reason:
-                            check()
-                            queued += await self._queue_automatic_read(
-                                adapter,
-                                generation,
-                                snapshot,
-                                chat.id,
-                                None,
-                                max_id,
-                                reason=reason,
-                                chat_name=chat.name,
-                                link=f"/chat/{chat.id}",
-                                action="startup_read",
-                            )
-                            check()
-                except AccountChanged:
-                    raise
-                except Exception as e:
-                    check()
-                    logger.warning(
-                        "startup_scan_chat_failed",
-                        chat_id=chat.id,
-                        category=type(e).__name__,
-                    )
-
-            check()
-            logger.info(
-                "startup_scan_completed",
-                chats_processed=total,
-                reads_queued=queued,
-            )
-        except AccountChanged:
-            raise
-        except Exception as e:
-            check()
-            logger.warning("startup_scan_failed", category=type(e).__name__)
+            await self._run_read_scan(adapter, startup=True)
+        except Exception as error:
+            raise_if_task_stopped()
+            logger.warning("startup_scan_failed", category=type(error).__name__)
 
     async def reconcile_autoread(self, adapter: TelethonAdapter) -> None:
         """Repair missed updates only for explicitly enabled auto-read scopes."""
+        await self._run_read_scan(adapter, startup=False)
+
+    async def _run_read_scan(self, adapter: TelethonAdapter, *, startup: bool) -> None:
         raise_if_task_stopped()
-        # The recovery task may have yielded between authorizing its saved
-        # session and starting this coroutine. Do not adopt a replacement.
         if self.chat_repo is not adapter or not adapter.is_connected():
             return
         generation = self._account_generation
 
-        async def reconcile() -> None:
+        async def scan() -> None:
             try:
-                await self._reconcile_autoread(adapter, generation)
+                await self._scan_unread(adapter, generation, startup=startup)
             except AccountChanged:
                 return
 
-        await run_with_task_deadline(reconcile, None, name="autoread_reconciliation")
+        await run_with_task_deadline(scan, None, name="autoread_scan")
 
-    async def _reconcile_autoread(
-        self, adapter: TelethonAdapter, generation: int
+    @staticmethod
+    def _has_global_read_rules(user: User | None) -> bool:
+        return bool(
+            user
+            and (
+                user.autoread_service_messages
+                or user.autoread_polls
+                or user.autoread_bots
+                or user.autoread_regex
+            )
+        )
+
+    async def _scan_unread(
+        self, adapter: TelethonAdapter, generation: int, *, startup: bool
     ) -> None:
         def check() -> None:
             self._ensure_account_current(adapter, generation)
 
+        explicit_reason = "autoread_rule_startup" if startup else "autoread_reconcile"
+        action = "startup_read" if startup else "autoread"
+
+        async def queue_scope(chat: Chat, topic: Chat | None = None) -> bool:
+            topic_id = topic.id if topic else None
+            snapshot = await self._read_snapshot(chat.id, topic_id, check_current=check)
+            user, rules = snapshot
+            max_id = (topic or chat).last_message_id
+            if any(rule.rule_type == RuleType.AUTOREAD for rule in rules):
+                reason = explicit_reason
+            elif (
+                include_global
+                and topic is None
+                and chat.unread_count == 1
+                and user is not None
+                and self._has_global_read_rules(user)
+            ):
+                message = chat.unread_message
+                if message is None:
+                    messages = await adapter.get_messages(chat.id, limit=1)
+                    check()
+                    message = messages[0] if messages else None
+                if message is None or message.is_outgoing:
+                    return False
+                reason = await self._match_global_autoread(user, message)
+                max_id = message.id
+                if not reason:
+                    return False
+            else:
+                return False
+            check()
+            return await self._queue_automatic_read(
+                adapter,
+                generation,
+                snapshot,
+                chat.id,
+                topic_id,
+                max_id,
+                reason=reason,
+                chat_name=chat.name,
+                topic_name=topic.name if topic else None,
+                link=f"/forum/{chat.id}" if topic else f"/chat/{chat.id}",
+                action=action,
+            )
+
+        check()
+        include_global = startup and self._has_global_read_rules(
+            await self.user_repo.get_user(self.rule_repo.user_id)
+        )
         check()
         stored_rules = await self.rule_repo.get_all(rule_type=RuleType.AUTOREAD)
         check()
-        rules = [rule for rule in stored_rules if rule.user_id == self.user_id]
-        check()
-        if not rules or not adapter.is_connected():
+        scopes: dict[int, set[int | None]] = {}
+        for rule in stored_rules:
+            scopes.setdefault(rule.chat_id, set()).add(rule.topic_id)
+        if (not scopes and not include_global) or not adapter.is_connected():
             return
 
-        chat_ids = sorted({rule.chat_id for rule in rules})
+        unread_chats = await adapter.get_all_unread_chats(
+            None if include_global else sorted(scopes)
+        )
         check()
-        unread_chats = await adapter.get_all_unread_chats(chat_ids)
-        check()
+        queued = 0
         for chat in unread_chats:
             check()
-            if chat.type == ChatType.FORUM:
-                chat_rules = [rule for rule in rules if rule.chat_id == chat.id]
-                topic_ids = (
-                    None
-                    if any(rule.topic_id is None for rule in chat_rules)
-                    else [
-                        rule.topic_id
-                        for rule in chat_rules
-                        if rule.topic_id is not None
-                    ]
-                )
-                try:
-                    check()
-                    topics = await adapter.get_unread_topics(chat.id, topic_ids)
-                    check()
-                except FloodWaitError:
-                    check()
-                    raise
-                except AccountChanged:
-                    raise
-                except Exception as exc:
-                    check()
-                    logger.warning(
-                        "reconcile_forum_failed",
-                        chat_id=chat.id,
-                        category=type(exc).__name__,
-                    )
+            if not chat.unread_count:
+                continue
+            try:
+                if chat.type != ChatType.FORUM:
+                    queued += await queue_scope(chat)
                     continue
+                topic_ids = scopes.get(chat.id)
+                if not topic_ids:
+                    continue
+                topics = await adapter.get_unread_topics(
+                    chat.id,
+                    None
+                    if None in topic_ids
+                    else sorted(i for i in topic_ids if i is not None),
+                )
+                check()
                 for topic in topics:
                     check()
-                    snapshot = await self._read_snapshot(
-                        chat.id, topic.id, check_current=check
-                    )
-                    if any(rule.rule_type == RuleType.AUTOREAD for rule in snapshot[1]):
-                        check()
-                        await self._queue_automatic_read(
-                            adapter,
-                            generation,
-                            snapshot,
-                            chat.id,
-                            topic.id,
-                            topic.last_message_id,
-                            reason="autoread_reconcile",
-                            chat_name=chat.name,
-                            topic_name=topic.name,
-                            link=f"/forum/{chat.id}",
-                        )
-                        check()
-            else:
-                snapshot = await self._read_snapshot(chat.id, None, check_current=check)
-                if any(rule.rule_type == RuleType.AUTOREAD for rule in snapshot[1]):
-                    check()
-                    await self._queue_automatic_read(
-                        adapter,
-                        generation,
-                        snapshot,
-                        chat.id,
-                        None,
-                        chat.last_message_id,
-                        reason="autoread_reconcile",
-                        chat_name=chat.name,
-                        link=f"/chat/{chat.id}",
-                    )
-                    check()
+                    queued += await queue_scope(chat, topic)
+            except AccountChanged, FloodWaitError:
+                raise
+            except Exception as error:
+                check()
+                if not startup and chat.type != ChatType.FORUM:
+                    raise
+                logger.warning(
+                    "autoread_scan_chat_failed",
+                    chat_id=chat.id,
+                    category=type(error).__name__,
+                )
         check()
+        if startup:
+            logger.info(
+                "startup_scan_completed",
+                chats_processed=len(unread_chats),
+                reads_queued=queued,
+            )
 
-    async def toggle_ai_autoread(
-        self, chat_id: int, topic_id: Optional[int], enabled: bool
-    ) -> Optional[Rule]:
-        return await self._toggle_rule(chat_id, topic_id, RuleType.AI_AUTOREAD, enabled)
-
-    async def toggle_autoread(
-        self, chat_id: int, topic_id: Optional[int], enabled: bool
-    ) -> Optional[Rule]:
-        return await self._toggle_rule(chat_id, topic_id, RuleType.AUTOREAD, enabled)
-
-    async def set_autoreact(
-        self,
-        chat_id: int,
-        topic_id: Optional[int],
-        enabled: bool,
-        config: Dict[str, Any],
-    ) -> Optional[Rule]:
-        return await self._toggle_rule(
-            chat_id, topic_id, RuleType.AUTOREACT, enabled, config
-        )
-
-    async def _toggle_rule(
+    async def set_rule(
         self,
         chat_id: int,
         topic_id: Optional[int],
@@ -1020,19 +905,8 @@ class RuleService:
         )
         with guard:
             return await self.rule_repo.set_scope(
-                Rule(
-                    user_id=self.user_id,
-                    rule_type=rule_type,
-                    chat_id=chat_id,
-                    topic_id=topic_id,
-                    config=config or {},
-                ),
-                enabled,
-                update_config=config is not None,
+                chat_id, topic_id, rule_type, enabled, config
             )
-
-    async def apply_autoread_to_all_topics(self, forum_id: int, enabled: bool):
-        await self.rule_repo.set_forum_autoread(self.user_id, forum_id, enabled)
 
     async def simulate_process_message(
         self,
@@ -1061,13 +935,7 @@ class RuleService:
         topic_id: Optional[int],
     ) -> Dict[str, Any]:
         def ensure_current() -> None:
-            raise_if_task_stopped()
-            if (
-                self.chat_repo is not adapter
-                or self._account_generation != generation
-                or getattr(adapter, "_retired", False)
-            ):
-                raise AccountChanged()
+            self._ensure_account_current(adapter, generation)
 
         ensure_current()
         context = await adapter.get_message_context(chat_id, msg_id)

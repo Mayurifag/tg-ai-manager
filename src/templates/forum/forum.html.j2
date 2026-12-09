@@ -61,9 +61,9 @@ Forum Topics
 <p id="topic-list-status" role="status" aria-live="polite"></p>
 {% if not chats %}<p>No more topics.</p>{% endif %}
 <nav aria-label="Topic pages">
-    {% if has_cursor %}<a href="{{ account_path_prefix }}{{ url_for('forum.forum_view', chat_id=chat.id) }}">First topics</a>{% endif %}
+    {% if has_cursor %}<a href="{{ url_for('forum.forum_view', account_id=current_account_id, chat_id=chat.id) }}">First topics</a>{% endif %}
     {% if next_cursor %}
-    <a href="{{ account_path_prefix }}{{ url_for('forum.forum_view', chat_id=chat.id, **next_cursor) }}">Next topics</a>
+    <a href="{{ url_for('forum.forum_view', account_id=current_account_id, chat_id=chat.id, **next_cursor) }}">Next topics</a>
     {% endif %}
 </nav>
 

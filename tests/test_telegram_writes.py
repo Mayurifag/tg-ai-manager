@@ -20,19 +20,20 @@ class TelegramWrites(unittest.IsolatedAsyncioTestCase):
             get_input_entity=AsyncMock(return_value=peer),
             send_message=AsyncMock(),
         )
-        events = []
-
-        async def receive(event):
-            events.append(event)
-
         queue = TelegramWriteQueue()
-        ops = WriteOps(client, None, queue, receive)
+        ops = WriteOps(client, None, queue, None)
         await queue.start()
         try:
-            await ops.send_message(42, "Topic message", topic_id=7)
-            await ops.send_message(42, "Topic reply", topic_id=7, reply_to=9)
-            await ops.send_message(42, "Channel comment", reply_to=11, comment=True)
-            await queue._queue.join()
+            completions = [
+                await ops.queue_message(42, "Topic message", topic_id=7),
+                await ops.queue_message(42, "Topic reply", topic_id=7, reply_to=9),
+                await ops.queue_message(
+                    42, "Channel comment", reply_to=11, comment=True
+                ),
+            ]
+            for result in await asyncio.gather(*completions):
+                self.assertIsNone(result.error)
+                self.assertFalse(result.uncertain)
         finally:
             await queue.stop()
             await ops.close()
@@ -47,28 +48,35 @@ class TelegramWrites(unittest.IsolatedAsyncioTestCase):
                 ),
             ],
         )
-        self.assertEqual([event.type for event in events], ["message_sent"] * 3)
-        self.assertEqual([event.topic_id for event in events], [7, 7, None])
 
-    async def test_message_failure_is_reported_to_the_transcript(self):
+    async def test_rejected_send_is_distinct_from_unknown_delivery(self):
         client = SimpleNamespace(
             get_input_entity=AsyncMock(return_value=types.InputPeerChat(42)),
-            send_message=AsyncMock(side_effect=errors.ChatWriteForbiddenError(None)),
+            send_message=AsyncMock(
+                side_effect=[
+                    errors.ChatWriteForbiddenError(None),
+                    ConnectionError(),
+                    errors.SlowModeWaitError(None, capture=18),
+                ]
+            ),
         )
-        receive = AsyncMock()
         queue = TelegramWriteQueue()
-        ops = WriteOps(client, None, queue, receive)
+        ops = WriteOps(client, None, queue, None)
         await queue.start()
         try:
-            await ops.send_message(42, "Rejected")
-            await queue._queue.join()
+            rejected = await (await ops.queue_message(42, "Rejected"))
+            unknown = await (await ops.queue_message(42, "Unknown"))
+            limited = await (await ops.queue_message(42, "Too soon"))
         finally:
             await queue.stop()
             await ops.close()
 
-        event = receive.await_args.args[0]
-        self.assertEqual(event.type, "message_failed")
-        self.assertEqual(event.text, "Telegram could not send the message.")
+        self.assertFalse(rejected.uncertain)
+        self.assertEqual(rejected.error, "Telegram could not send the message.")
+        self.assertTrue(unknown.uncertain)
+        self.assertEqual(limited.retry_after, 18)
+        self.assertFalse(limited.uncertain)
+        self.assertEqual(client.send_message.await_count, 3)
 
     async def test_definite_reaction_rejection_does_not_block_other_messages(self):
         client = SimpleNamespace(
@@ -320,9 +328,9 @@ class TelegramWrites(unittest.IsolatedAsyncioTestCase):
         )
         handlers = EventHandlers(client, MessageParser(client, None), None, AsyncMock())
         receive = AsyncMock()
-        handlers.add_event_listener(receive)
+        handlers.event_sink = receive
         update = types.UpdateMessageReactions(types.PeerUser(42), 7, partial)
         update._entities = {42: types.User(42, first_name="Fixture")}
-        await handlers._process_reaction_update(update)
+        await handlers._handle_other_updates(update)
         client.get_messages.assert_awaited_once_with(42, ids=[7])
         self.assertTrue(receive.await_args.args[0].message_model.reactions[0].is_chosen)

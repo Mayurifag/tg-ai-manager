@@ -7,7 +7,6 @@ if (combinedFeed && combinedStatus) {
   let refreshing = false;
   let loadedPage = 1;
   let pageActive = true;
-  let lastFragment;
   const retry = document.getElementById("combined-feed-retry");
   let retryPage = false;
   retry.onclick = () =>
@@ -96,7 +95,8 @@ if (combinedFeed && combinedStatus) {
       return;
 
     const nextPage = Number(end.dataset.nextPage);
-    if (!Number.isSafeInteger(nextPage) || nextPage < 2) {
+    const snapshot = end.dataset.snapshot;
+    if (!Number.isSafeInteger(nextPage) || nextPage < 2 || !snapshot) {
       end.hidden = true;
       return;
     }
@@ -104,16 +104,26 @@ if (combinedFeed && combinedStatus) {
     loadingMore = true;
     combinedStatus.textContent = "Loading chats…";
     let continueLoading = false;
+    let refresh = false;
     try {
       const params = new URLSearchParams({
         page: String(nextPage),
         fragment: "1",
+        snapshot,
       });
       const response = await fetch(`/accounts/all?${params}`, {
         redirect: "error",
         signal: AbortSignal.timeout(REQUEST_TIMEOUT),
       });
       if (redirectToRemainingAccount(response)) return;
+      if (response.status === 409 || response.status === 410) {
+        combinedStatus.textContent =
+          "The chat list changed. Refresh to load more chats.";
+        retryPage = false;
+        retry.hidden = false;
+        refresh = true;
+        return;
+      }
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
 
       const fragment = parseFragment(await response.text());
@@ -121,16 +131,14 @@ if (combinedFeed && combinedStatus) {
       const incomingList = fragment.querySelector(".chat-list");
       const incomingEnd = fragment.querySelector("#combined-feed-end");
       const chatList = getChatList();
-      if (!incomingList || !incomingEnd || !chatList)
+      if (
+        !incomingList ||
+        incomingEnd?.dataset.snapshot !== snapshot ||
+        !chatList
+      )
         throw new Error("Invalid chat page");
 
-      const existing = new Set(
-        Array.from(chatList.children, (card) => cardKey(card)),
-      );
       for (const card of Array.from(incomingList.children)) {
-        const key = cardKey(card);
-        if (existing.has(key)) continue;
-        existing.add(key);
         remember(card);
         window.parseAppleEmojis(card);
         chatList.appendChild(card);
@@ -140,7 +148,6 @@ if (combinedFeed && combinedStatus) {
       end.hidden = incomingEnd.hidden;
       loadedPage = nextPage;
       retry.hidden = true;
-      lastFragment = undefined;
       combinedStatus.textContent = "";
       continueLoading = !end.hidden;
     } catch (error) {
@@ -150,7 +157,8 @@ if (combinedFeed && combinedStatus) {
       retry.hidden = false;
     } finally {
       loadingMore = false;
-      if (continueLoading) void loadMoreChats();
+      if (refresh) void refreshCombinedFeed();
+      else if (continueLoading) void loadMoreChats();
     }
   }
 
@@ -175,10 +183,7 @@ if (combinedFeed && combinedStatus) {
       if (redirectToRemainingAccount(response)) return;
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const html = await response.text();
-      if (
-        html !== lastFragment &&
-        !combinedFeed.contains(document.activeElement)
-      ) {
+      if (!combinedFeed.contains(document.activeElement)) {
         const fragment = parseFragment(html);
         if (!fragment) return;
         const cards = getChatList()?.children || [];
@@ -187,7 +192,6 @@ if (combinedFeed && combinedStatus) {
         );
         const top = anchor?.getBoundingClientRect().top;
         updateFragment(fragment);
-        lastFragment = html;
         if (anchor && window.scrollY > 0) {
           const replacement = Array.from(getChatList().children).find(
             (card) => cardKey(card) === cardKey(anchor),
@@ -209,8 +213,8 @@ if (combinedFeed && combinedStatus) {
       return;
     } finally {
       refreshing = false;
-      void loadMoreChats();
     }
+    void loadMoreChats();
   }
 
   window.addEventListener("scroll", loadMoreChats, { passive: true });
@@ -228,6 +232,5 @@ if (combinedFeed && combinedStatus) {
 
   if (combinedFeed.hasAttribute("data-stale")) void refreshCombinedFeed();
   else void loadMoreChats();
-  if (combinedFeed.hasAttribute("data-live"))
-    setInterval(refreshCombinedFeed, 30_000);
+  setInterval(refreshCombinedFeed, 30_000);
 }

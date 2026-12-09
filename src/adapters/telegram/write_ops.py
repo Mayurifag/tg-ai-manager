@@ -1,5 +1,6 @@
 import asyncio
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -27,6 +28,13 @@ PRE_REACTION_TIMEOUT = 10
 # shortcut: allow 10 seconds for a best-effort reaction update or failure event;
 # revisit if legitimate notifications routinely take longer.
 POST_REACTION_UPDATE_TIMEOUT = 10
+
+
+@dataclass(frozen=True)
+class MessageSendResult:
+    error: str | None = None
+    uncertain: bool = False
+    retry_after: int | None = None
 
 
 class WriteOps:
@@ -104,7 +112,7 @@ class WriteOps:
             chat_id, topic_id, message_id, is_current=is_current
         )
 
-    async def send_message(
+    async def queue_message(
         self,
         chat_id: int,
         text: str,
@@ -112,35 +120,53 @@ class WriteOps:
         reply_to: Optional[int] = None,
         *,
         comment: bool = False,
-    ) -> None:
+    ) -> asyncio.Future[MessageSendResult]:
         if self._closed:
             raise RuntimeError("Write operations are closed")
 
+        completion = asyncio.get_running_loop().create_future()
+        rejected = (
+            "Telegram could not send the comment."
+            if comment
+            else "Telegram could not send the message."
+        )
+
         async def send() -> None:
-            if self._closed:
+            if completion.done():
                 return
+            result = MessageSendResult(uncertain=True)
+            rpc_started = False
             try:
+                if self._closed:
+                    result = MessageSendResult(rejected)
+                    return
                 entity = await self.client.get_input_entity(chat_id)
                 if not entity:
                     raise LookupError("Telegram did not return the chat")
+                if completion.done():
+                    return
+                if self._closed:
+                    result = MessageSendResult(rejected)
+                    return
+                rpc_started = True
                 target = reply_to or topic_id
                 if comment:
-                    await self.client.send_message(
+                    sent = await self.client.send_message(
                         entity, text, comment_to=target, parse_mode=None
                     )
                 else:
-                    await self.client.send_message(
+                    sent = await self.client.send_message(
                         entity, text, reply_to=target, parse_mode=None
                     )
-            except asyncio.CancelledError:
-                raise
-            except (errors.FloodWaitError, errors.FloodPremiumWaitError) as error:
+            except (
+                errors.FloodWaitError,
+                errors.FloodPremiumWaitError,
+                errors.SlowModeWaitError,
+            ) as error:
                 seconds = max(1, error.seconds)
-                await self._notify_message(
-                    chat_id,
-                    topic_id,
-                    "message_failed",
+                result = MessageSendResult(
                     f"Telegram is limiting messages. Try again in {seconds} seconds.",
+                    retry_after=seconds,
                 )
             except Exception as error:
                 logger.warning(
@@ -148,47 +174,21 @@ class WriteOps:
                     chat_id=chat_id,
                     category=type(error).__name__,
                 )
-                await self._notify_message(
-                    chat_id,
-                    topic_id,
-                    "message_failed",
-                    "Telegram could not send the comment."
-                    if comment
-                    else "Telegram could not send the message.",
-                )
+                if not rpc_started or (
+                    isinstance(error, errors.RPCError)
+                    and 400 <= abs(error.code or 0) < 500
+                    and not isinstance(error, errors.TimedOutError)
+                ):
+                    result = MessageSendResult(rejected)
             else:
-                await self._notify_message(
-                    chat_id,
-                    topic_id,
-                    "message_sent",
-                    "Comment sent" if comment else "Message sent",
-                )
+                if sent is not None:
+                    result = MessageSendResult()
+            finally:
+                if not completion.done():
+                    completion.set_result(result)
 
         await self._write_queue.enqueue(send)
-
-    async def _notify_message(
-        self, chat_id: int, topic_id: Optional[int], event_type: str, text: str
-    ) -> None:
-        if not self._dispatch_fn:
-            return
-        try:
-            await self._dispatch_fn(
-                SystemEvent(
-                    type=event_type,
-                    text=text,
-                    chat_name="",
-                    chat_id=chat_id,
-                    topic_id=topic_id,
-                )
-            )
-        except asyncio.CancelledError:
-            raise
-        except Exception as error:
-            logger.error(
-                "message_notification_failed",
-                chat_id=chat_id,
-                category=type(error).__name__,
-            )
+        return completion
 
     async def send_reaction(self, chat_id: int, msg_id: int, emoji: str) -> bool:
         if self._closed:

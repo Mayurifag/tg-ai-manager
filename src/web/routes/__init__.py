@@ -8,7 +8,7 @@ from src.infrastructure.logging import get_logger
 from src.infrastructure.security import SecretStorageError
 from src.requests import BadRequest, require_account_token, require_int
 from src.domain.errors import InvalidRuleConfiguration
-from src.web.routes.accounts import accounts_bp
+from src.web.routes.accounts import accounts_bp, combined_scope_is_current
 from src.web.routes.auth import auth_bp
 from src.web.routes.brief import brief_bp
 from src.web.routes.chat import chat_bp
@@ -34,10 +34,8 @@ def register_routes(app: Quart):
         settings_bp,
         stickers_bp,
     ):
-        app.register_blueprint(bp)
         app.register_blueprint(
             bp,
-            name_prefix="account",
             url_prefix="/accounts/<int:account_id>" + (bp.url_prefix or ""),
         )
     app.register_blueprint(health_bp)
@@ -166,18 +164,14 @@ def register_routes(app: Quart):
     async def login_required():
         path = request_path()
         if (
-            request.blueprint == "accounts"
-            or path.startswith("/static/")
+            not hasattr(request, "_account_scope")
             or path.startswith("/api/auth/")
             or path
             in {
                 "/login",
-                "/api/health",
-                "/api/live",
                 "/api/rules/export",
                 "/api/settings/reset",
             }
-            or request.endpoint is None
         ):
             return
 
@@ -186,13 +180,6 @@ def register_routes(app: Quart):
         if not adapter or not adapter.is_connected():
             if path.startswith("/api/"):
                 return jsonify({"error": "Telegram account is not connected"}), 503
-            if (
-                path == "/"
-                and not getattr(request, "_account_scope", None)
-                and app.saved_account_labels
-                and app.account_id not in app.saved_account_labels
-            ):
-                return redirect("/accounts/all")
             return redirect(account_path("/login"))
         request._account_adapter = adapter
 
@@ -220,7 +207,8 @@ def register_routes(app: Quart):
             # Login and reset own the lifecycle lock themselves.
             return
         require_account_token(adapter)
-        if request.endpoint.removeprefix("account.") in {
+        if request.endpoint in {
+            "chat.send_message",
             "settings.api_debug_process",
             "brief.suggest_replies",
             "brief.save_profile",
@@ -248,20 +236,10 @@ def register_routes(app: Quart):
             else:
                 return response
         elif combined_snapshot is not None:
-            labels, accounts = combined_snapshot
-            if labels == app.saved_account_labels and all(
-                (app if account_id == app.account_id else app.accounts.get(account_id))
-                is account
-                and account.tg_adapter is snapshot_adapter
-                and getattr(snapshot_adapter, "_retired", False) is not True
-                for account_id, account, snapshot_adapter in accounts
-            ):
+            if combined_scope_is_current(app, combined_snapshot):
                 return response
         else:
-            if (
-                adapter is None
-                or request.endpoint.removeprefix("account.") == "events.event_stream"
-            ):
+            if adapter is None or request.endpoint == "events.event_stream":
                 return response
             if (
                 _get_tg_adapter() is adapter

@@ -1,6 +1,7 @@
 import asyncio
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
+from functools import partial
 from html import escape as html_escape
 from typing import TYPE_CHECKING, Any, List, Optional
 
@@ -47,25 +48,15 @@ class EventHandlers:
         client: Any,
         parser: "MessageParser",
         media: "MediaManager",
-        get_topic_name_fn: Callable[[int, int], Awaitable[Optional[str]]],
+        get_topic_name_fn: Callable[[int, int, float], Awaitable[Optional[str]]],
         invalidate_topic_name_fn: Optional[Callable[[int, int], None]] = None,
-        *,
-        get_topic_name_before_fn: Optional[
-            Callable[[int, int, float], Awaitable[Optional[str]]]
-        ] = None,
     ) -> None:
         self.client = client
         self._parser = parser
         self._media = media
         self._get_topic_name_fn = get_topic_name_fn
-        self._get_topic_name_before_fn = get_topic_name_before_fn
         self._invalidate_topic_name_fn = invalidate_topic_name_fn
-        self.listeners: List[Callable[[SystemEvent], Awaitable[None]]] = []
-
-    def add_event_listener(
-        self, callback: Callable[[SystemEvent], Awaitable[None]]
-    ) -> None:
-        self.listeners.append(callback)
+        self.event_sink: Callable[[SystemEvent], Awaitable[None]] | None = None
 
     async def _event_chat(self, event: Any) -> tuple[Any, str]:
         raise_if_task_stopped()
@@ -95,14 +86,11 @@ class EventHandlers:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + EVENT_NAME_LOOKUP_TIMEOUT
 
-        async def lookup() -> Optional[str]:
-            if self._get_topic_name_before_fn:
-                return await self._get_topic_name_before_fn(chat_id, topic_id, deadline)
-            return await self._get_topic_name_fn(chat_id, topic_id)
-
         try:
             return await run_with_task_deadline(
-                lookup, deadline, name="event_topic_name"
+                lambda: self._get_topic_name_fn(chat_id, topic_id, deadline),
+                deadline,
+                name="event_topic_name",
             )
         except Exception as error:
             raise_if_task_stopped()
@@ -147,25 +135,12 @@ class EventHandlers:
             raise_if_task_stopped()
 
     async def _dispatch(self, event: SystemEvent) -> None:
-        async def deliver() -> None:
+        raise_if_task_stopped()
+        try:
+            if self.event_sink is not None:
+                await self.event_sink(event)
+        finally:
             raise_if_task_stopped()
-            for listener in self.listeners:
-                raise_if_task_stopped()
-                try:
-                    await listener(event)
-                except Exception as e:
-                    raise_if_task_stopped()
-                    logger.error(
-                        "event_listener_error",
-                        listener=getattr(
-                            listener, "__qualname__", type(listener).__name__
-                        ),
-                        category=type(e).__name__,
-                    )
-                finally:
-                    raise_if_task_stopped()
-
-        await run_with_task_deadline(deliver, None, name="telegram_event_dispatch")
 
     def _extract_forum_topic_id(self, chat: Any, message: Any) -> Optional[int]:
         if not getattr(chat, "forum", False):
@@ -189,17 +164,19 @@ class EventHandlers:
         """Register all Telethon event handlers on the given client."""
         from telethon import events
 
-        client.add_event_handler(self._handle_new_message, events.NewMessage())
-        client.add_event_handler(self._handle_edited_message, events.MessageEdited())
+        client.add_event_handler(self._handle_message, events.NewMessage())
+        client.add_event_handler(
+            partial(self._handle_message, edited=True), events.MessageEdited()
+        )
         client.add_event_handler(self._handle_deleted_message, events.MessageDeleted())
         client.add_event_handler(self._handle_chat_action, events.ChatAction())
         client.add_event_handler(self._handle_other_updates)
 
-    async def _handle_new_message(self, event: Any) -> None:
+    async def _handle_message(self, event: Any, *, edited: bool = False) -> None:
         try:
             avatar_generation = self._media.avatar_generation()
             message_date = getattr(event.message, "date", None)
-            if isinstance(message_date, datetime):
+            if not edited and isinstance(message_date, datetime):
                 logger.info(
                     "telegram_message_received",
                     chat_id=event.chat_id,
@@ -217,6 +194,9 @@ class EventHandlers:
                 )
             if event.chat_id:
                 self._parser._cache_message_chat(event.message.id, event.chat_id)
+                if edited:
+                    self._media.invalidate_message(event.chat_id, event.message.id)
+                    self._media.remember_messages(event.chat_id, [event.message])
 
             chat, chat_name = await self._event_chat(event)
 
@@ -227,71 +207,29 @@ class EventHandlers:
             )
             topic_id = self._extract_forum_topic_id(chat, event.message)
             self._invalidate_edited_topic(event.chat_id, topic_id, event.message)
-            topic_name = None
-            if topic_id:
-                topic_name = await self._topic_name(event.chat_id, topic_id)
-
-            preview = domain_msg.get_preview_text()
+            topic_name = (
+                await self._topic_name(event.chat_id, topic_id) if topic_id else None
+            )
 
             sys_event = SystemEvent(
-                type="message",
-                text=preview,
+                type="edited" if edited else "message",
+                text=domain_msg.get_preview_text(),
                 chat_name=chat_name,
                 topic_name=topic_name,
                 chat_id=event.chat_id,
                 topic_id=topic_id,
                 link=message_link(event.chat_id, topic_id),
                 message_model=domain_msg,
+                edit_pts=getattr(getattr(event, "original_update", None), "pts", None)
+                if edited
+                else None,
                 scope_known=chat is not None
                 and (not getattr(chat, "forum", False) or topic_id is not None),
             )
             await self._dispatch(sys_event)
         except Exception as e:
             logger.error(
-                "handle_new_message_error",
-                category=type(e).__name__,
-            )
-
-    async def _handle_edited_message(self, event: Any) -> None:
-        try:
-            avatar_generation = self._media.avatar_generation()
-            if event.chat_id:
-                self._parser._cache_message_chat(event.message.id, event.chat_id)
-                self._media.invalidate_message(event.chat_id, event.message.id)
-                self._media.remember_messages(event.chat_id, [event.message])
-
-            chat, chat_name = await self._event_chat(event)
-
-            domain_msg = await self._parser._parse_message(
-                event.message,
-                chat_id=event.chat_id,
-                avatar_generation=avatar_generation,
-            )
-            preview = domain_msg.get_preview_text()
-
-            topic_id = self._extract_forum_topic_id(chat, event.message)
-            self._invalidate_edited_topic(event.chat_id, topic_id, event.message)
-            topic_name = None
-            if topic_id:
-                topic_name = await self._topic_name(event.chat_id, topic_id)
-
-            sys_event = SystemEvent(
-                type="edited",
-                text=preview,
-                chat_name=chat_name,
-                topic_name=topic_name,
-                chat_id=event.chat_id,
-                topic_id=topic_id,
-                link=message_link(event.chat_id, topic_id),
-                message_model=domain_msg,
-                edit_pts=getattr(getattr(event, "original_update", None), "pts", None),
-                scope_known=chat is not None
-                and (not getattr(chat, "forum", False) or topic_id is not None),
-            )
-            await self._dispatch(sys_event)
-        except Exception as e:
-            logger.error(
-                "handle_edited_message_error",
+                "handle_edited_message_error" if edited else "handle_new_message_error",
                 category=type(e).__name__,
             )
 

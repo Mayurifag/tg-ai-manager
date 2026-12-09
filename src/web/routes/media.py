@@ -12,7 +12,6 @@ from quart import (
     redirect,
     request,
     stream_with_context,
-    url_for,
 )
 from telethon.tl.types import DocumentAttributeFilename
 from werkzeug.http import dump_options_header
@@ -52,11 +51,7 @@ async def _media_response(chat_id: int, msg_id: int, size_type: str):
     if not content:
         abort(404)
     if content.data is None:
-        response = redirect(
-            account_path(
-                url_for("media.stream_document", chat_id=chat_id, msg_id=msg_id)
-            )
-        )
+        response = redirect(account_path(f"/media/stream/{chat_id}/{msg_id}"))
     else:
         response = await make_response(content.data)
         response.mimetype = (

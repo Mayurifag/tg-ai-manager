@@ -2,18 +2,10 @@ from quart import Quart, request, send_from_directory
 import asyncio
 import mimetypes
 
-from src.adapters.telegram.client import TelethonAdapter
-from src.adapters.valkey_repo import ValkeyActionRepository, ValkeyEventRepository
-from src.application.interactors import ChatInteractor
-from src.brief.scan import BriefScans
 from src.brief.store import BriefStore
-from src.infrastructure.event_bus import EventBus
-from src.infrastructure.tasks import BackgroundTasks
-from src.rules.service import RuleService
 from src.users.sqlite_repo import SqliteUserRepository
 from src.web.account_runtime import AccountRuntime
 from src.requests import ValidatedJSONProvider, ValidatedRequest
-from src.web.events import EventBroadcaster
 
 
 class TypedQuart(Quart):
@@ -107,30 +99,16 @@ class TypedQuart(Quart):
             inflight.set_result(outcome)
             self._shutdown_inflight = None
 
-    tg_adapter: TelethonAdapter
-    account_id: int
     accounts: dict[int, AccountRuntime]
     saved_account_labels: dict[int, str | None]
     pending_account_id: int | None
-    action_repo: ValkeyActionRepository
-    event_repo: ValkeyEventRepository
     user_repo: SqliteUserRepository
     brief_store: BriefStore
-    brief_scans: BriefScans
-    brief_ai_lock: asyncio.Lock
-    brief_ai_retry: dict[int, float]
-    rule_service: RuleService
-    chat_interactor: ChatInteractor
-    event_bus: EventBus
-    managed_tasks: BackgroundTasks
     login_lock: asyncio.Lock
-    _account_transition_revision: int
-    _account_transition_depth: int
     _lifecycle_lock: asyncio.Lock
     _startup_owner: asyncio.Task[None] | None
     _startup_complete: bool
     _startup_unwinding: bool
     _shutdown_started: bool
     _shutdown_inflight: asyncio.Future[str] | None
-    events: EventBroadcaster
     shutdown_event: asyncio.Event

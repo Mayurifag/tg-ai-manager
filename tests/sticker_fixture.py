@@ -271,7 +271,7 @@ def fixture_app(fake=None):
     queue = TelegramWriteQueue()
     media = MediaManager(fake)
     workspace = StickerWorkspace(fake, media, queue)
-    app.tg_adapter = SimpleNamespace(
+    adapter = SimpleNamespace(
         stickers=workspace,
         is_connected=queue.is_running,
         _retired=False,
@@ -279,12 +279,16 @@ def fixture_app(fake=None):
         display_name="Fixture User",
         profile_avatar_id=None,
     )
-    app.chat_interactor = SimpleNamespace(_ensure_repository_current=lambda _: None)
 
     async def user(_):
         return None
 
     app.user_repo = SimpleNamespace(get_user=user)
+    app.accounts[1] = SimpleNamespace(
+        account_id=1,
+        tg_adapter=adapter,
+        chat_interactor=SimpleNamespace(_ensure_repository_current=lambda _: None),
+    )
     app.before_serving(queue.start)
 
     @app.after_serving

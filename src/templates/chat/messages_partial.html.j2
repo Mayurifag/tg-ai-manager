@@ -19,8 +19,9 @@
     {% elif msg.is_gif %}
     <img src="{{ media_root }}/stream/{{ chat_id }}/{{ msg.id }}" class="inline-media" loading="lazy" alt="GIF">
     {% else %}
+    {% set photo = media_root ~ '/' ~ chat_id ~ '/' ~ msg.id %}
     <button type="button" class="media-image-button" aria-label="Open photo" onclick="openLightbox(this.firstElementChild)">
-        <img src="{{ media_root }}/{{ chat_id }}/{{ msg.id }}" class="inline-media lightbox-trigger" data-full-src="{{ media_root }}/{{ chat_id }}/{{ msg.id }}/full" loading="lazy" alt="Photo">
+        <img src="{{ photo if msg.grouped_id else photo ~ '/full' }}" class="inline-media lightbox-trigger" data-full-src="{{ photo }}/full" loading="lazy" alt="Photo"{% if not msg.grouped_id %} onerror="this.onerror=null; this.src='{{ photo }}'"{% endif %}>
     </button>
     {% endif %}
 </div>

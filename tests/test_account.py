@@ -1,24 +1,31 @@
 import gzip
 import json
 import os
+import re
 import unittest
 from datetime import datetime, timezone
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from quart import jsonify
+from telethon.crypto import AuthKey
 from telethon.errors import FloodWaitError
+from telethon.sessions import StringSession
 
 from src.adapters.telegram import TelethonAdapter
+from src.adapters.valkey_repo import ValkeyEventRepository
 from src.application.interactors import CHAT_PAGE_SIZE, ChatInteractor
 from src.config import get_settings
-from src.domain.models import Chat, ChatType, SystemEvent
-from src.rules.models import Rule
+from src.domain.models import Chat, ChatType, Message, SystemEvent
+from src.rules.models import Rule, RuleType
 from src.rules.service import RuleService
+from src.rules.sqlite_repo import SqliteRuleRepository
 from src.users.models import User
-from src.web import create_app
+from src.users.sqlite_repo import SqliteUserRepository
+from src.web import create_app, run_migrations
 from src.web.events import EventBroadcaster
 
 
@@ -36,9 +43,15 @@ class AccountScope(unittest.IsolatedAsyncioTestCase):
             profile_avatar_id=42,
             get_chat_avatar=AsyncMock(return_value=b"avatar"),
         )
-        self.app.tg_adapter = self.adapter
-        self.app.chat_interactor = ChatInteractor(self.adapter, None)
-        self.user = User(username="@example", session_string="fixture", telegram_id=42)
+        self.account = self.app.accounts[1] = SimpleNamespace(
+            account_id=1,
+            tg_adapter=self.adapter,
+            chat_interactor=ChatInteractor(self.adapter, None),
+            events=EventBroadcaster(prefix="/accounts/1"),
+        )
+        self.user = User(
+            id=1, username="@example", session_string="fixture", telegram_id=42
+        )
         self.app.user_repo = SimpleNamespace(get_user=AsyncMock(return_value=self.user))
         self.client = self.app.test_client()
 
@@ -47,7 +60,7 @@ class AccountScope(unittest.IsolatedAsyncioTestCase):
         return {"X-Requested-With": "XMLHttpRequest", "X-Account-Token": token}
 
     async def test_stale_page_cannot_read_or_reset_replacement_account(self):
-        for path in ("/api/chat/42/read", "/api/settings/reset"):
+        for path in ("/accounts/1/api/chat/42/read", "/accounts/1/api/settings/reset"):
             body = {"intent": "forget-saved"} if path.endswith("/reset") else {}
             result = await self.client.post(
                 path, headers=self.headers("old"), json=body
@@ -55,17 +68,18 @@ class AccountScope(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result.status_code, 409)
         self.adapter.mark_as_read.assert_not_called()
         result = await self.client.post(
-            "/api/chat/42/read", headers=self.headers("current"), json={}
+            "/accounts/1/api/chat/42/read", headers=self.headers("current"), json={}
         )
         self.assertEqual(result.status_code, 202)
         self.adapter.mark_as_read.assert_awaited_once()
 
     async def test_stale_page_cannot_subscribe_to_replacement_account(self):
         result = await self.client.get(
-            "/api/events/stream?account=old", headers={"Accept": "text/event-stream"}
+            "/accounts/1/api/events/stream?account=old",
+            headers={"Accept": "text/event-stream"},
         )
         self.assertIn(b"account_changed", await result.get_data())
-        self.assertEqual(self.app.events.client_count, 0)
+        self.assertEqual(self.account.events.client_count, 0)
 
     def isolated_app(self):
         directory = self.enterContext(TemporaryDirectory())
@@ -83,12 +97,21 @@ class AccountScope(unittest.IsolatedAsyncioTestCase):
 
     async def test_failed_qr_replacement_returns_token_only_to_initiating_page(self):
         app = self.isolated_app()
-        async with app.test_app() as running:
+        run_migrations(app.root_path)
+        session = StringSession()
+        session.set_dc(1, "192.0.2.1", 443)
+        session.auth_key = AuthKey(b"\x01" * 256)
+        self.user.session_string = session.save()
+        await SqliteUserRepository(get_settings().DB_PATH).create_user(self.user)
+        with patch.object(TelethonAdapter, "connect"):
+            await app.startup()
+        self.addAsyncCleanup(app.shutdown)
+        async with app.app_context():
+            account = app.accounts[1]
+            running = app
             client = running.test_client()
-            await app.user_repo.create_user(self.user)
-            app.saved_account_labels[1] = self.user.username
-            original = app.tg_adapter.account_token
-            page = await client.get("/login")
+            original = account.tg_adapter.account_token
+            page = await client.get("/accounts/1/login")
             login_html = await page.get_data(as_text=True)
             self.assertIn(f'data-account="{original}"', login_html)
             self.assertNotIn("Back to all accounts", login_html)
@@ -98,17 +121,17 @@ class AccountScope(unittest.IsolatedAsyncioTestCase):
                 side_effect=FloodWaitError(None, capture=7),
             ):
                 failed = await client.post(
-                    "/api/auth/qr/start", headers=self.headers(original)
+                    "/accounts/1/api/auth/qr/start", headers=self.headers(original)
                 )
             self.assertEqual(failed.status_code, 429)
             self.assertEqual(failed.headers["Retry-After"], "7")
             token = failed.headers.get("X-Account-Token")
-            self.assertEqual(token, app.tg_adapter.account_token)
+            self.assertEqual(token, account.tg_adapter.account_token)
             self.assertNotEqual(token, original)
             forget = {"intent": "forget-saved"}
             for path, body in (
-                ("/api/auth/qr/start", {}),
-                ("/api/settings/reset", forget),
+                ("/accounts/1/api/auth/qr/start", {}),
+                ("/accounts/1/api/settings/reset", forget),
             ):
                 stale = await client.post(
                     path, headers=self.headers(original), json=body
@@ -117,7 +140,9 @@ class AccountScope(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("X-Account-Token", stale.headers)
             self.assertIsNotNone(await app.user_repo.get_user(1))
             result = await client.post(
-                "/api/settings/reset", headers=self.headers(token), json=forget
+                "/accounts/1/api/settings/reset",
+                headers=self.headers(token),
+                json=forget,
             )
             self.assertEqual(result.status_code, 200)
             self.assertIsNone(await app.user_repo.get_user(1))
@@ -129,7 +154,6 @@ class AccountScope(unittest.IsolatedAsyncioTestCase):
             await client.get("/accounts/add")
             account_id = app.pending_account_id
             account = app.accounts[account_id]
-            self.assertIsNot(account.brief_ai_lock, app.brief_ai_lock)
             adapter = account.tg_adapter
             headers = self.headers(adapter.account_token)
             base = f"/accounts/{account_id}/api"
@@ -139,15 +163,16 @@ class AccountScope(unittest.IsolatedAsyncioTestCase):
             with (
                 patch.object(adapter, "get_session_string", return_value="fixture"),
                 patch.object(adapter, "activate_login"),
-                patch("src.web.routes.auth.start_account_jobs"),
+                patch.object(account, "start_jobs"),
             ):
                 login = await client.get(f"{base}/auth/qr/status?attempt_id=attempt")
             self.assertEqual(await login.get_json(), {"status": "authorized"})
             self.assertIsNone(app.pending_account_id)
             rules = account.rule_service.rule_repo
-            saved = await rules.set_scope(Rule(user_id=account_id, chat_id=7), True)
+            saved = await rules.set_scope(7, None, RuleType.AUTOREAD, True)
             await client.get("/accounts/add")
             pending = app.accounts[app.pending_account_id]
+            self.assertIsNot(account.brief_ai_lock, pending.brief_ai_lock)
 
             for options, expected in (
                 ({}, 400),
@@ -190,13 +215,15 @@ class AccountScope(unittest.IsolatedAsyncioTestCase):
             start_qr_login=AsyncMock(return_value="fixture-qr"),
         )
 
-        async def replace(**_):
-            self.app.tg_adapter = new_adapter
+        async def restart():
+            self.account.tg_adapter = new_adapter
+            return new_adapter
 
-        with patch("src.web.routes.auth.reload_tg_adapter", replace):
-            result = await self.client.post(
-                "/api/auth/qr/start", headers=self.headers("current"), json={}
-            )
+        self.account.restart_login = restart
+        self.account.shutdown_event = self.app.shutdown_event
+        result = await self.client.post(
+            "/accounts/1/api/auth/qr/start", headers=self.headers("current"), json={}
+        )
         self.assertEqual(result.status_code, 200, await result.get_data())
         self.assertEqual(new_adapter._expected_login_account_id, 42)
         self.assertEqual((await result.get_json())["account_token"], "new-attempt")
@@ -206,27 +233,33 @@ class AccountScope(unittest.IsolatedAsyncioTestCase):
         self.adapter.stickers = SimpleNamespace(
             check=lambda: None, prefetch=lambda: None, cached_summaries=lambda: None
         )
-        page = await self.client.get("/stickers")
+        page = await self.client.get("/accounts/1/stickers")
         html = await page.get_data(as_text=True)
         self.assertEqual(page.status_code, 200)
         for content in ("Example Person", "@example", "/media/avatar/42"):
             self.assertIn(content, html)
         self.assertIn('class="account-nav-avatar"', html)
         self.assertNotIn('aria-label="All accounts"', html)
-        image = await self.client.get("/media/avatar/42")
+        image = await self.client.get("/accounts/1/media/avatar/42")
         self.assertEqual(image.status_code, 200)
         self.assertEqual(await image.get_data(), b"avatar")
         self.assertEqual(image.headers["Cache-Control"], "private, no-cache")
         conditional = {"If-None-Match": image.headers["ETag"]}
-        cached = await self.client.get("/media/avatar/42", headers=conditional)
+        cached = await self.client.get(
+            "/accounts/1/media/avatar/42", headers=conditional
+        )
         self.assertEqual(cached.status_code, 304)
         self.assertEqual(await cached.get_data(), b"")
         self.adapter.get_chat_avatar.return_value = b"changed"
-        changed = await self.client.get("/media/avatar/42", headers=conditional)
+        changed = await self.client.get(
+            "/accounts/1/media/avatar/42", headers=conditional
+        )
         self.assertEqual(changed.status_code, 200)
         self.assertEqual(await changed.get_data(), b"changed")
         self.adapter.get_chat_avatar.return_value = None
-        missing = await self.client.get("/media/avatar/42", headers=conditional)
+        missing = await self.client.get(
+            "/accounts/1/media/avatar/42", headers=conditional
+        )
         self.assertEqual(missing.status_code, 404)
         self.assertEqual(missing.headers["Cache-Control"], "no-store")
 
@@ -237,14 +270,14 @@ class AccountScope(unittest.IsolatedAsyncioTestCase):
             GEMINI_MODEL="global-model",
         )
         with patch("src.web.routes.settings.get_settings", return_value=config):
-            page = await self.client.get("/settings")
+            page = await self.client.get("/accounts/1/settings")
             rejected_key = await self.client.patch(
-                "/api/settings",
+                "/accounts/1/api/settings",
                 headers=self.headers("current"),
                 json={"ai_api_key": "per-account-key"},
             )
             rejected_model = await self.client.patch(
-                "/api/settings",
+                "/accounts/1/api/settings",
                 headers=self.headers("current"),
                 json={"ai_model": "per-account-model"},
             )
@@ -261,13 +294,14 @@ class AccountScope(unittest.IsolatedAsyncioTestCase):
     async def test_rule_service_uses_the_global_gemini_configuration(self):
         classifier = object()
         user = User(
+            id=1,
             ai_prompt="test-prompt",
         )
         with patch(
             "src.rules.service.GeminiClassifier", return_value=classifier
         ) as factory:
             service = RuleService(
-                None,
+                SimpleNamespace(user_id=1),
                 None,
                 self.adapter,
                 self.app.user_repo,
@@ -320,45 +354,12 @@ class AccountScope(unittest.IsolatedAsyncioTestCase):
     async def test_rule_import_requires_explicit_confirmation(self):
         with patch("src.web.routes.settings.import_rules_from_remote") as importer:
             result = await self.client.post(
-                "/api/rules/import",
+                "/accounts/1/api/rules/import",
                 headers=self.headers("current"),
                 json={"replace": 1},
             )
         self.assertEqual(result.status_code, 400)
         importer.assert_not_called()
-
-    async def test_unscoped_export_selects_one_secondary_and_rejects_ambiguity(self):
-        def account(account_id):
-            return SimpleNamespace(
-                account_id=account_id,
-                tg_adapter=SimpleNamespace(
-                    _retired=False,
-                    display_name=f"Account {account_id}",
-                    is_connected=lambda: False,
-                ),
-                rule_service=SimpleNamespace(
-                    rule_repo=SimpleNamespace(get_all=AsyncMock(return_value=[]))
-                ),
-            )
-
-        self.app.accounts[2] = account(2)
-        self.app.saved_account_labels = {2: "@second"}
-        token = "x" * 32
-        with patch(
-            "src.web.routes.settings.get_settings",
-            return_value=SimpleNamespace(RULES_EXPORT_TOKEN=token),
-        ):
-            selected = await self.client.get(
-                "/api/rules/export", headers={"Authorization": f"Bearer {token}"}
-            )
-            self.app.accounts[3] = account(3)
-            self.app.saved_account_labels[3] = "@third"
-            result = await self.client.get(
-                "/api/rules/export", headers={"Authorization": f"Bearer {token}"}
-            )
-        self.assertEqual(selected.status_code, 200)
-        self.assertEqual(result.status_code, 409)
-        self.assertIn("account-specific", (await result.get_json())["error"])
 
     async def test_disconnected_export_uses_the_saved_telegram_identity(self):
         account = SimpleNamespace(
@@ -381,7 +382,8 @@ class AccountScope(unittest.IsolatedAsyncioTestCase):
             return_value=SimpleNamespace(RULES_EXPORT_TOKEN=token),
         ):
             result = await self.client.get(
-                "/api/rules/export", headers={"Authorization": f"Bearer {token}"}
+                "/accounts/2/api/rules/export",
+                headers={"Authorization": f"Bearer {token}"},
             )
 
         self.assertEqual(result.status_code, 200)
@@ -420,7 +422,8 @@ class AccountScope(unittest.IsolatedAsyncioTestCase):
             ),
         ):
             result = await self.client.get(
-                "/api/rules/export", headers={"Authorization": f"Bearer {token}"}
+                "/accounts/2/api/rules/export",
+                headers={"Authorization": f"Bearer {token}"},
             )
 
         self.assertEqual(result.status_code, 409)
@@ -468,7 +471,7 @@ class AccountScope(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(page.status_code, 200)
         self.assertLess(html.index("Older unread"), html.index("Newer read"))
         for prefix, name, avatar_id in (
-            ("", "Example Person", 42),
+            ("/accounts/1", "Example Person", 42),
             ("/accounts/2", "Second Account", 84),
         ):
             self.assertIn(f'aria-label="Account: {name}"', html)
@@ -493,9 +496,8 @@ class AccountScope(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Older unread", html)
 
         self.adapter.is_connected = lambda: False
-        page = await self.client.get("/")
-        self.assertEqual(page.location, "/login")
-        del self.app.saved_account_labels[1]
+        page = await self.client.get("/accounts/1/")
+        self.assertEqual(page.location, "/accounts/1/login")
         page = await self.client.get("/")
         self.assertEqual(page.location, "/accounts/all")
 
@@ -503,26 +505,27 @@ class AccountScope(unittest.IsolatedAsyncioTestCase):
         self,
     ):
         self.add_second_account()
-        await self.client.get("/")
-        await self.app.chat_interactor.handle_event(
+        await self.client.get("/accounts/1/")
+        await self.account.chat_interactor.handle_event(
             SystemEvent("message", "Fixture update", "Fixture", chat_id=42)
         )
         self.adapter.get_chats.return_value = [
             Chat(43, "Updated row", 1, ChatType.USER)
         ]
-        for path in ("/", "/accounts/all"):
+        for path in ("/accounts/1/", "/accounts/all"):
             page = await self.client.get(path)
             html = await page.get_data(as_text=True)
             self.assertIn("Newer read", html)
             self.assertIn("data-stale", html)
         self.assertEqual(self.adapter.get_chats.await_count, 1)
-        fresh = await self.client.get("/api/chats?prefetch=0")
+        fresh = await self.client.get("/accounts/1/api/chats?prefetch=0")
         self.assertIn("Updated row", (await fresh.get_json())["html"])
         self.assertNotIn(
-            "data-stale", await (await self.client.get("/")).get_data(as_text=True)
+            "data-stale",
+            await (await self.client.get("/accounts/1/")).get_data(as_text=True),
         )
 
-    async def test_combined_feed_marks_the_next_page_without_pagination_links(self):
+    async def test_combined_feed_keeps_page_boundaries_when_a_chat_becomes_unread(self):
         other = self.add_second_account()
         self.adapter.get_chats = AsyncMock(
             return_value=[
@@ -545,10 +548,21 @@ class AccountScope(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Previous chats", html)
         self.assertNotIn("Next chats", html)
 
-        next_page = await self.client.get("/accounts/all?page=2&fragment=1")
+        snapshot = re.search(r'data-snapshot="([^"]+)"', html).group(1)
+        rows = self.adapter.get_chats.return_value
+        self.adapter.get_chats.return_value = [
+            *rows[:-1],
+            replace(rows[-1], unread_count=1),
+        ]
+        await self.account.chat_interactor.handle_event(
+            SystemEvent("message", "Fixture update", "Chat 21", chat_id=21)
+        )
+        next_path = f"/accounts/all?page=2&fragment=1&snapshot={snapshot}"
+        next_page = await self.client.get(next_path)
         next_html = await next_page.get_data(as_text=True)
         self.assertEqual(next_html.count('class="chat-card-wrapper"'), 1)
         self.assertIn('title="Chat 21"', next_html)
+        self.assertEqual(self.adapter.get_chats.await_count, 1)
         self.assertIn('data-next-page=""', next_html)
         self.assertNotIn("Previous chats", next_html)
         self.assertNotIn("Next chats", next_html)
@@ -568,28 +582,42 @@ class AccountScope(unittest.IsolatedAsyncioTestCase):
             refreshed_html.index("New unread"), refreshed_html.index("Chat 1")
         )
         self.assertIn('title="Chat 21"', refreshed_html)
+        other.is_connected = lambda: False
+        expired = await self.client.get(next_path)
+        self.assertEqual(expired.status_code, 410)
 
-    async def test_all_accounts_redirects_when_only_one_account_is_saved(self):
-        self.app.saved_account_labels = {1: "@example"}
+    async def test_debug_history_does_not_store_message_previews(self):
+        repo = ValkeyEventRepository("redis://127.0.0.1:6379", user_id=1)
+        self.addAsyncCleanup(repo.close)
+        pipe = MagicMock()
+        pipe.__aenter__.return_value = pipe
+        pipe.execute = AsyncMock()
+        text = "Private message preview"
+        event = SystemEvent("message", text, "Fixture", chat_id=21)
+        with patch.object(repo.redis, "pipeline", return_value=pipe):
+            await repo.add_event(event)
+        payload = json.loads(next(iter(pipe.zadd.call_args.args[1])))
+        self.assertEqual(payload["text"], "New message")
+        self.assertEqual(payload["chat_id"], 21)
+        self.assertEqual(event.text, text)
 
-        page = await self.client.get("/accounts/all")
-        self.assertEqual(page.status_code, 302)
-        self.assertEqual(page.location, "/")
-
-        fragment = await self.client.get("/accounts/all?fragment=1")
-        self.assertEqual(fragment.status_code, 204)
-        self.assertEqual(fragment.headers["X-Account-Redirect"], "/")
-
+    async def test_all_accounts_redirects_when_fewer_than_two_accounts_are_saved(self):
         self.add_second_account()
-        self.app.saved_account_labels = {2: "@secondary"}
-        page = await self.client.get("/accounts/all")
-        self.assertEqual(page.location, "/accounts/2/")
-        fragment = await self.client.get("/accounts/all?fragment=1")
-        self.assertEqual(fragment.status_code, 204)
-        self.assertEqual(fragment.headers["X-Account-Redirect"], "/accounts/2/")
+        for labels, destination in (
+            ({2: "@secondary"}, "/accounts/2/"),
+            ({}, "/accounts/add"),
+        ):
+            self.app.saved_account_labels = labels
+            page = await self.client.get("/accounts/all")
+            self.assertEqual(page.status_code, 302)
+            self.assertEqual(page.location, destination)
+            fragment = await self.client.get("/accounts/all?fragment=1")
+            self.assertEqual(fragment.status_code, 204)
+            self.assertEqual(fragment.headers["X-Account-Redirect"], destination)
 
     async def test_combined_feed_discards_a_retired_account_response(self):
         other = self.add_second_account()
+        other.is_connected = lambda: not other._retired
 
         async def retire_during_render(*_, **__):
             other._retired = True
@@ -603,45 +631,44 @@ class AccountScope(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(page.status_code, 409)
         self.assertNotIn("stale account content", await page.get_data(as_text=True))
+        page = await self.client.get("/accounts/all")
+        html = await page.get_data(as_text=True)
+        self.assertEqual(page.status_code, 200)
+        self.assertIn("Unavailable accounts", html)
+        self.assertIn("Newer read", html)
+        self.assertNotIn("Older unread", html)
 
-    async def test_health_discards_a_retired_account_response(self):
-        self.adapter._source_session_string = "fixture"
-        self.adapter._login_attempt_id = None
-        self.adapter._login_finalized = True
-        self.adapter._self_id = 42
-        self.adapter.client = SimpleNamespace(reconnect_count=0)
-        self.adapter._write_queue = SimpleNamespace(
-            queue_size=lambda: 0, is_running=lambda: True
-        )
-        self.app.event_bus = SimpleNamespace(_subscribers=[])
-
-        def retire_during_response(payload):
-            response = jsonify(payload)
-            self.adapter._retired = True
-            return response
-
-        with (
-            patch(
-                "src.web.routes.health._check_sqlite",
-                AsyncMock(return_value=True),
-            ),
-            patch(
-                "src.web.routes.health._check_valkey",
-                AsyncMock(return_value=True),
-            ),
-            patch(
-                "src.web.routes.health._check_account",
-                AsyncMock(return_value=(True, True)),
-            ),
-            patch(
-                "src.web.routes.health.jsonify",
-                side_effect=retire_during_response,
-            ),
-        ):
+    async def test_health_marks_a_disconnected_account_without_hiding_healthy_account(
+        self,
+    ):
+        offline = self.add_second_account()
+        offline.is_connected = lambda: False
+        for adapter in (self.adapter, offline):
+            adapter.client = SimpleNamespace(reconnect_count=0)
+            adapter._write_queue = SimpleNamespace(
+                queue_size=lambda: 0, is_running=adapter.is_connected
+            )
+        self.isolated_app()
+        run_migrations(self.app.root_path)
+        repo = self.app.user_repo = SqliteUserRepository(get_settings().DB_PATH)
+        await repo.create_user(self.user)
+        await repo.create_user(User(id=2, username="@secondary", session_string="two"))
+        with patch("src.web.routes.health.Redis.ping", AsyncMock(return_value=True)):
             result = await self.client.get("/api/health")
-
-        self.assertEqual(result.status_code, 409)
-        self.assertNotIn('"status":"ok"', await result.get_data(as_text=True))
+            self.adapter.is_connected = lambda: False
+            unavailable = await self.client.get("/api/health")
+            self.adapter.is_connected = lambda: True
+            await repo.delete_user(1)
+            missing = await self.client.get("/api/health")
+        self.assertEqual(result.status_code, 200)
+        payload = await result.get_json()
+        self.assertEqual(payload["status"], "degraded")
+        self.assertEqual(
+            [(account["id"], account["connected"]) for account in payload["accounts"]],
+            [(1, True), (2, False)],
+        )
+        self.assertEqual(unavailable.status_code, 503)
+        self.assertEqual(missing.status_code, 503)
 
     async def test_scoped_mutation_and_media_only_use_the_selected_account(self):
         other = self.add_second_account()
@@ -729,10 +756,63 @@ class AccountScope(unittest.IsolatedAsyncioTestCase):
             get_all_unread_chats=AsyncMock(return_value=[]),
         )
         rule_repo = SimpleNamespace(
-            get_all=AsyncMock(return_value=[Rule(user_id=2, chat_id=7)])
+            user_id=2, get_all=AsyncMock(return_value=[Rule(user_id=2, chat_id=7)])
         )
-        service = RuleService(rule_repo, None, adapter, None, user_id=2)
+        service = RuleService(rule_repo, None, adapter, None)
 
         await service.reconcile_autoread(adapter)
 
         adapter.get_all_unread_chats.assert_awaited_once_with([7])
+
+    async def test_startup_and_recovery_share_explicit_scopes_without_widening_writes(
+        self,
+    ):
+        app = self.isolated_app()
+        run_migrations(app.root_path)
+        path = get_settings().DB_PATH
+        users = SqliteUserRepository(path)
+        await users.create_user(
+            User(id=2, telegram_id=42, autoread_service_messages=True)
+        )
+        rules = SqliteRuleRepository(path, user_id=2)
+        await rules.set_scope(-7, 3, RuleType.AUTOREAD, True)
+        now = datetime.now(timezone.utc)
+        service_message = Message(10, "Joined", now, "Fixture", False, is_service=True)
+        forum = Chat(-7, "Forum", 3, ChatType.FORUM)
+        topic = Chat(3, "Watched", 1, ChatType.TOPIC, last_message_id=19)
+        group = Chat(
+            -8, "One unread", 1, ChatType.GROUP, unread_message=service_message
+        )
+        backlog = Chat(-9, "Two unread", 2, ChatType.GROUP)
+        scans = []
+        reads = []
+
+        async def unread(ids):
+            scans.append(ids)
+            return [forum, group, backlog] if ids is None else [forum]
+
+        async def queue_read(
+            chat_id, topic_id, max_id, validate, _, *, selective, **names
+        ):
+            self.assertTrue(await validate())
+            reads.append((chat_id, topic_id, max_id, selective))
+            return True
+
+        adapter = SimpleNamespace(
+            _retired=False,
+            is_connected=lambda: True,
+            get_all_unread_chats=unread,
+            get_unread_topics=AsyncMock(return_value=[topic]),
+            mark_automatic_as_read=queue_read,
+        )
+        service = RuleService(rules, None, adapter, users)
+        await service.run_startup_scan(adapter)
+        self.assertEqual(reads, [(-7, 3, 19, False), (-8, None, 10, True)])
+        reads.clear()
+        await service.reconcile_autoread(adapter)
+        self.assertEqual(reads, [(-7, 3, 19, False)])
+        self.assertEqual(scans, [None, [-7]])
+        self.assertEqual(
+            [call.args for call in adapter.get_unread_topics.await_args_list],
+            [(-7, [3]), (-7, [3])],
+        )

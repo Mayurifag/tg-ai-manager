@@ -1,22 +1,22 @@
 import json
 import time
 from datetime import datetime
-from typing import List, TypeVar, Generic, Dict, Any
-from dataclasses import asdict, is_dataclass, replace
+from typing import List, Dict, Any
+from dataclasses import asdict, replace
 from redis.asyncio import Redis
 from src.domain.errors import LogUnavailable
 from src.domain.models import ActionLog, SystemEvent
+from src.infrastructure.json_data import json_serializer
 from src.infrastructure.logging import get_logger
 from src.infrastructure.tasks import raise_if_cancelled, raise_if_task_stopped
 
 logger = get_logger(__name__)
 
-T = TypeVar("T")
 MAX_LOG_ENTRIES = 10_000
 LOG_RETENTION_SECONDS = 3 * 60 * 60
 
 
-class BaseValkeyLogRepository(Generic[T]):
+class BaseValkeyLogRepository:
     """
     Shared logic for logging time-series data to Valkey (Redis) using ZSETs.
     Handles serialization, insertion with scoring, and manual cleanup.
@@ -26,18 +26,6 @@ class BaseValkeyLogRepository(Generic[T]):
         self.redis = Redis.from_url(redis_url, decode_responses=True)
         self.key_prefix = key_prefix
         self.ttl_seconds = ttl_seconds
-
-    def _serialize(self, obj: Any) -> Any:
-        """Recursively convert datetime objects to ISO format."""
-        if isinstance(obj, datetime):
-            return obj.isoformat()
-        if isinstance(obj, dict):
-            return {k: self._serialize(v) for k, v in obj.items()}
-        if isinstance(obj, list):
-            return [self._serialize(v) for v in obj]
-        if is_dataclass(obj) and not isinstance(obj, type):
-            return self._serialize(asdict(obj))
-        return obj
 
     @staticmethod
     def _restore_date(record: Any) -> None:
@@ -58,7 +46,7 @@ class BaseValkeyLogRepository(Generic[T]):
     async def _add_item(self, item_dict: Dict[str, Any], score: float) -> None:
         try:
             raise_if_task_stopped()
-            data_str = json.dumps(self._serialize(item_dict))
+            data_str = json.dumps(item_dict, default=json_serializer)
             async with self.redis.pipeline(transaction=True) as pipe:
                 raise_if_task_stopped()
                 pipe.zadd(self.key_prefix, {data_str: score})
@@ -113,12 +101,11 @@ class BaseValkeyLogRepository(Generic[T]):
             raise_if_cancelled()
 
 
-class ValkeyActionRepository(BaseValkeyLogRepository[ActionLog]):
-    def __init__(self, redis_url: str, *, user_id: int = 1):
-        suffix = f":{user_id}" if user_id != 1 else ""
+class ValkeyActionRepository(BaseValkeyLogRepository):
+    def __init__(self, redis_url: str, *, user_id: int):
         super().__init__(
             redis_url,
-            key_prefix=f"action_log{suffix}",
+            key_prefix=f"action_log:{user_id}",
             ttl_seconds=LOG_RETENTION_SECONDS,
         )
         self.sequence_key = "action_log_seq"
@@ -158,18 +145,23 @@ class ValkeyActionRepository(BaseValkeyLogRepository[ActionLog]):
         return results
 
 
-class ValkeyEventRepository(BaseValkeyLogRepository[SystemEvent]):
-    def __init__(self, redis_url: str, *, user_id: int = 1):
-        suffix = f":{user_id}" if user_id != 1 else ""
+class ValkeyEventRepository(BaseValkeyLogRepository):
+    def __init__(self, redis_url: str, *, user_id: int):
         super().__init__(
             redis_url,
-            key_prefix=f"system_events{suffix}",
+            key_prefix=f"system_events:{user_id}",
             ttl_seconds=LOG_RETENTION_SECONDS,
         )
 
     async def add_event(self, event: SystemEvent) -> None:
-        # We don't need to persist 'rendered_html' as it is transient/large
-        event_copy = asdict(replace(event, rendered_html=None, message_model=None))
+        label = {
+            "message": "New message",
+            "edited": "Message edited",
+            "action": "Chat action",
+        }.get(event.type, event.text)
+        event_copy = asdict(
+            replace(event, text=label, rendered_html=None, message_model=None)
+        )
 
         await self._add_item(event_copy, event.date.timestamp())
 

@@ -6,9 +6,9 @@ from quart import Blueprint, abort, current_app, jsonify, render_template, reque
 from src.application.interactors import (
     CHAT_PAGE_SIZE,
     MAX_CHAT_PAGE_SIZE,
-    ChatSnapshotExpired,
 )
-from src.domain.errors import LogUnavailable, ReactionBlocked
+from src.application.chat_snapshots import ChatSnapshotExpired
+from src.domain.errors import AccountChanged, LogUnavailable, ReactionBlocked
 from src.domain.models import ChatType
 from src.container import (
     account_check,
@@ -33,9 +33,12 @@ from src.rules.models import RuleType
 chat_bp = Blueprint("chat", __name__)
 logger = get_logger(__name__)
 ACTION_HISTORY_TIMEOUT = 2.0
+SEND_CONFIRMATION_TIMEOUT = 25.0
+DELIVERY_UNKNOWN = "Could not confirm delivery. Check Telegram before retrying."
 
 
-def bad_request(error: BadRequest):
+@chat_bp.errorhandler(BadRequest)
+async def bad_request(error: BadRequest):
     return jsonify({"error": str(error)}), 400
 
 
@@ -96,10 +99,7 @@ async def _chat_list_page(
 
 @chat_bp.route("/api/chats")
 async def api_chats():
-    try:
-        params = query_values({"snapshot", "offset", "refresh", "limit", "prefetch"})
-    except BadRequest as error:
-        return bad_request(error)
+    params = query_values({"snapshot", "offset", "refresh", "limit", "prefetch"})
     snapshot = params.get("snapshot") or None
     raw_offset = params.get("offset", "0")
     raw_limit = params.get("limit", str(CHAT_PAGE_SIZE))
@@ -246,10 +246,7 @@ async def api_chat_history(chat_id: int):
         or int(raw_offset) >= 2**31
     ):
         return jsonify({"error": "Invalid history offset"}), 400
-    try:
-        topic_id = optional_int(request.args.to_dict(), "topic_id")
-    except BadRequest as e:
-        return bad_request(e)
+    topic_id = optional_int(request.args.to_dict(), "topic_id")
 
     check = account_check()
     messages = await interactor.get_chat_messages(
@@ -266,10 +263,7 @@ async def api_chat_history(chat_id: int):
 @chat_bp.route("/api/chat/<int(signed=True):chat_id>/read", methods=["POST"])
 async def mark_read(chat_id: int):
     interactor = get_chat_interactor()
-    try:
-        topic_id = parse_mark_read(await request.get_json())
-    except BadRequest as e:
-        return bad_request(e)
+    topic_id = parse_mark_read(await request.get_json())
 
     try:
         await interactor.repository.mark_as_read(chat_id, topic_id=topic_id)
@@ -284,10 +278,8 @@ async def mark_read(chat_id: int):
 async def send_message(chat_id: int):
     interactor = get_chat_interactor()
     repository = request._account_adapter
-    try:
-        body = parse_send_message(await request.get_json())
-    except BadRequest as error:
-        return bad_request(error)
+    check = account_check()
+    body = parse_send_message(await request.get_json())
 
     chat = await interactor.get_chat(chat_id)
     if not chat:
@@ -303,7 +295,9 @@ async def send_message(chat_id: int):
             return jsonify({"error": "Select a channel post to comment on"}), 400
         context = await repository.get_message_context(chat_id, body["reply_to"])
         if context is None or not context.message.can_comment:
-            return jsonify({"error": "Comments are not available for this post"}), 409
+            return jsonify(
+                error="Comments are not available for this post", code="not_sent"
+            ), 409
     elif chat.type == ChatType.FORUM:
         if body["topic_id"] is None:
             return jsonify({"error": "Select a forum topic"}), 400
@@ -314,25 +308,47 @@ async def send_message(chat_id: int):
                 or not context.scope_known
                 or context.topic_id != body["topic_id"]
             ):
-                return jsonify({"error": "Reply target is not in this topic"}), 409
+                return jsonify(
+                    error="Reply target is not in this topic", code="not_sent"
+                ), 409
         elif await repository.get_forum_topic(chat_id, body["topic_id"]) is None:
             return jsonify({"error": "Topic not found"}), 404
     elif body["topic_id"] is not None:
         return jsonify({"error": "This chat does not have topics"}), 400
 
     try:
-        await repository.send_message(
-            chat_id,
-            body["text"],
-            body["topic_id"],
-            body["reply_to"],
-            comment=comment,
-        )
+        async with current_app.login_lock:
+            check()
+            if not repository.is_connected():
+                raise AccountChanged()
+            completion = await repository.queue_message(
+                chat_id,
+                body["text"],
+                body["topic_id"],
+                body["reply_to"],
+                comment=comment,
+            )
     except WriteQueueFull:
         return jsonify(
-            {"error": "Telegram is busy; the message was not queued. Try again."}
+            error="Telegram is busy; the message was not queued. Try again.",
+            code="not_sent",
         ), 503
-    return jsonify({"status": "queued"}), 202
+    try:
+        async with asyncio.timeout(SEND_CONFIRMATION_TIMEOUT):
+            result = await completion
+    except TimeoutError:
+        return jsonify(error=DELIVERY_UNKNOWN, code="delivery_unknown"), 504
+    if result.uncertain:
+        return jsonify(error=DELIVERY_UNKNOWN, code="delivery_unknown"), 504
+    if result.retry_after is not None:
+        return (
+            jsonify(error=result.error, code="not_sent"),
+            429,
+            {"Retry-After": str(result.retry_after)},
+        )
+    if result.error:
+        return jsonify(error=result.error, code="not_sent"), 422
+    return jsonify(status="sent")
 
 
 @chat_bp.route("/api/chat/<int(signed=True):chat_id>/authors")
@@ -381,10 +397,7 @@ async def api_get_chat_info(chat_id: int):
 )
 async def toggle_reaction(chat_id: int, msg_id: int):
     interactor = get_chat_interactor()
-    try:
-        reaction = parse_reaction(await request.get_json())
-    except BadRequest as e:
-        return bad_request(e)
+    reaction = parse_reaction(await request.get_json())
 
     try:
         success = await interactor.repository.send_reaction(chat_id, msg_id, reaction)

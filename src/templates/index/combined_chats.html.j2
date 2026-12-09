@@ -9,7 +9,7 @@
     <div class="chat-card-wrapper" data-account-id="{{ id }}" data-chat-id="{{ chat.id }}">{{ cards.render_chat_card(chat, prefix=prefix, account_name=name, account_avatar_id=avatar_id) }}</div>
     {% endfor %}
 </div>
-{% if not rows %}
-<p class="chat-list-status">{% if available %}No chats on this page.{% elif not unavailable %}No chats yet.{% else %}No chats are available to show.{% endif %}</p>
+{% if not rows and first_page %}
+<p class="chat-list-status">{% if not unavailable %}No chats yet.{% else %}No chats are available to show.{% endif %}</p>
 {% endif %}
-<div id="combined-feed-end" data-next-page="{{ page_number + 1 if has_next else '' }}" aria-hidden="true"{% if not has_next %} hidden{% endif %}></div>
+<div id="combined-feed-end" data-next-page="{{ next_page or '' }}" data-snapshot="{{ snapshot }}" aria-hidden="true"{% if not next_page %} hidden{% endif %}></div>

@@ -76,7 +76,7 @@
             <div class="user-profile-section">
                 <div class="sidebar-avatar" aria-hidden="true">
                     <span>{{ sidebar_name.lstrip('@')[:1] | upper or '?' }}</span>
-                    {% if profile_avatar_id %}<img data-media-src="{{ account_path_prefix }}{{ url_for('media.get_avatar', chat_id=profile_avatar_id) }}" alt="">{% endif %}
+                    {% if profile_avatar_id %}<img data-media-src="{{ account_path_prefix }}/media/avatar/{{ profile_avatar_id }}" alt="">{% endif %}
                 </div>
                 <div class="sidebar-user-info">
                     <div class="sidebar-username" title="{{ sidebar_name }}">{{ sidebar_name }}</div>
@@ -152,12 +152,12 @@
     <div id="global-tooltip"></div>
 
     <!-- Lightbox Modal -->
-    <dialog id="lightbox" aria-label="Photo viewer" onclick="closeLightbox()">
+    <dialog id="lightbox" aria-label="Photo viewer" onclick="if (event.target.tagName !== 'IMG') closeLightbox()">
         <button type="button" class="lightbox-close" onclick="closeLightbox()" aria-label="Close photo">&times;</button>
         <button type="button" class="lightbox-nav nav-prev" onclick="event.stopPropagation(); navigateLightbox(-1)" aria-label="Previous photo">&#10094;</button>
         <button type="button" class="lightbox-nav nav-next" onclick="event.stopPropagation(); navigateLightbox(1)" aria-label="Next photo">&#10095;</button>
         <div id="lightbox-loading">Loading full size...</div>
-        <img id="lightbox-img" alt="Full View" onclick="event.stopPropagation()">
+        <img id="lightbox-img" alt="Full View">
     </dialog>
 
 </body>

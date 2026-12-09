@@ -102,13 +102,11 @@ def parse_settings(data: Any) -> dict[str, Any]:
     bool_fields = {
         "autoread_service_messages",
         "autoread_polls",
-        "autoread_self",
         "debug_mode",
     }
     text_limits = {
         "autoread_bots": 4096,
         "autoread_regex": 1024,
-        "ai_provider": 32,
         "ai_prompt": 16384,
     }
     if not values or not values.keys() <= bool_fields | text_limits.keys():
@@ -116,7 +114,7 @@ def parse_settings(data: Any) -> dict[str, Any]:
     for key, value in values.items():
         if key in bool_fields:
             bool_value(values, key)
-        elif value is None and key.startswith("ai_"):
+        elif value is None and key == "ai_prompt":
             continue
         elif (
             not isinstance(value, str)
@@ -124,8 +122,6 @@ def parse_settings(data: Any) -> dict[str, Any]:
             or any(0xD800 <= ord(char) <= 0xDFFF for char in value)
         ):
             raise BadRequest(f"Invalid {key}")
-    if values.get("ai_provider") not in (None, "", "gemini"):
-        raise BadRequest("Only Gemini is supported")
     if values.get("autoread_regex"):
         try:
             regex.compile(values["autoread_regex"], regex.VERSION0)

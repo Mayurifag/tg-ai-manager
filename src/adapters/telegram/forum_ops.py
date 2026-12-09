@@ -290,11 +290,11 @@ class ForumOps:
             raise
 
     async def get_topic_name(
-        self, chat_id: int, topic_id: int, deadline: Optional[float] = None
+        self, chat_id: int, topic_id: int, deadline: float
     ) -> Optional[str]:
         def within_deadline() -> bool:
             raise_if_task_stopped()
-            return deadline is None or asyncio.get_running_loop().time() < deadline
+            return asyncio.get_running_loop().time() < deadline
 
         key = (chat_id, topic_id)
         try:

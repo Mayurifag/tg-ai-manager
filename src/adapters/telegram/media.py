@@ -516,7 +516,8 @@ class MediaManager:
                     for attr in getattr(media.document, "attributes", [])
                 )
             )
-            if not isinstance(media, MessageMediaPhoto) and not sticker:
+            album_photo = isinstance(media, MessageMediaPhoto) and message.grouped_id
+            if not album_photo and not sticker:
                 continue
             key = (chat_id, message.id)
             if (

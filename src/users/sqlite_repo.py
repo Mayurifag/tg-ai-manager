@@ -16,11 +16,9 @@ class SqliteUserRepository(BaseSqliteRepository):
             "is_premium",
             "autoread_service_messages",
             "autoread_polls",
-            "autoread_self",
             "autoread_bots",
             "autoread_regex",
             "debug_mode",
-            "ai_provider",
             "ai_prompt",
         }
     )
@@ -29,15 +27,15 @@ class SqliteUserRepository(BaseSqliteRepository):
         super().__init__(db_path)
         self.crypto = CryptoManager()
 
-    async def get_user(self, user_id: int = 1) -> Optional[User]:
+    async def get_user(self, user_id: int) -> Optional[User]:
         def _fetch():
             with self._connect() as conn:
                 cursor = conn.execute(
                     """
                     SELECT id, username, session_string, telegram_id,
-                           autoread_service_messages, autoread_polls, autoread_self,
+                           autoread_service_messages, autoread_polls,
                            autoread_bots, autoread_regex, is_premium, debug_mode,
-                           ai_provider, ai_prompt
+                           ai_prompt
                     FROM users WHERE id = ?
                 """,
                     (user_id,),
@@ -54,12 +52,10 @@ class SqliteUserRepository(BaseSqliteRepository):
                             row["autoread_service_messages"]
                         ),
                         autoread_polls=bool(row["autoread_polls"]),
-                        autoread_self=bool(row["autoread_self"]),
                         autoread_bots=row["autoread_bots"] or "",
                         autoread_regex=row["autoread_regex"] or "",
                         is_premium=bool(row["is_premium"]),
                         debug_mode=bool(row["debug_mode"]),
-                        ai_provider=row["ai_provider"],
                         ai_prompt=row["ai_prompt"],
                     )
                 return None
@@ -78,6 +74,18 @@ class SqliteUserRepository(BaseSqliteRepository):
 
         return await self._execute(fetch)
 
+    async def has_unverified_account(self) -> bool:
+        def find():
+            with self._connect() as conn:
+                return (
+                    conn.execute(
+                        "SELECT 1 FROM users WHERE session_string IS NOT NULL AND telegram_id IS NULL LIMIT 1"
+                    ).fetchone()
+                    is not None
+                )
+
+        return await self._execute(find)
+
     async def create_user(self, user: User) -> None:
         enc_session = self.crypto.encrypt(user.session_string)
 
@@ -87,10 +95,10 @@ class SqliteUserRepository(BaseSqliteRepository):
                     """
                     INSERT INTO users (
                         id, username, session_string, telegram_id,
-                        autoread_service_messages, autoread_polls, autoread_self,
+                        autoread_service_messages, autoread_polls,
                         autoread_bots, autoread_regex, is_premium, debug_mode,
-                        ai_provider, ai_prompt
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ai_prompt
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         user.id,
@@ -99,12 +107,10 @@ class SqliteUserRepository(BaseSqliteRepository):
                         user.telegram_id,
                         int(user.autoread_service_messages),
                         int(user.autoread_polls),
-                        int(user.autoread_self),
                         user.autoread_bots,
                         user.autoread_regex,
                         int(user.is_premium),
                         int(user.debug_mode),
-                        user.ai_provider,
                         user.ai_prompt,
                     ),
                 )

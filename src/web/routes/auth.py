@@ -23,11 +23,8 @@ from src.adapters.telegram.query_errors import unavailable
 from src.container import (
     _get_tg_adapter,
     account_path,
-    account_transition,
     get_account,
-    get_rule_service,
     get_user_repo,
-    reload_tg_adapter,
 )
 from src.domain.errors import AccountChanged, TelegramUnavailable
 from src.infrastructure.logging import get_logger
@@ -38,7 +35,6 @@ from src.infrastructure.tasks import (
     run_with_task_deadline,
 )
 from src.users.models import User
-from src.web.account_runtime import start_account_jobs
 from src.requests import (
     BadRequest,
     optional_empty_json_body,
@@ -100,8 +96,6 @@ async def login_page():
             check()
             if user and user.is_authenticated() and state[-1]:
                 return redirect(account_path("/"))
-            if app.account_id == 1 and (not user or not user.session_string):
-                return redirect("/accounts/add")
             return await render_template("auth/login.html.j2")
         finally:
             check()
@@ -142,8 +136,8 @@ async def qr_start():
                             "error": "Cannot verify the saved account while disconnected. Reconnect it before signing in again."
                         }
                     ), 409
-            await reload_tg_adapter(session_string=None)
-            adapter = _get_tg_adapter()
+            current_app.combined_snapshots.clear()
+            adapter = await get_account().restart_login()
 
             @after_this_request
             async def include_replacement_token(response):
@@ -339,7 +333,7 @@ async def _finish_login_locked(adapter) -> None:
         finally:
             _ensure_login_active(adapter)
 
-    with account_transition():
+    with get_account().transition():
         await run_with_task_deadline(finish, None, name="login_finalization")
 
 
@@ -384,13 +378,12 @@ async def _finalize_login_locked(adapter):
     else:
         if current_app.pending_account_id != account.account_id:
             raise AccountChanged()
-        if 1 in current_app.saved_account_labels:
-            legacy = await repo.get_user(1)
-            _ensure_login_active(adapter)
-            if legacy and legacy.session_string and legacy.telegram_id is None:
-                raise AccountLoginConflict(
-                    "Reconnect or forget the original account before adding another one."
-                )
+        unverified_account = await repo.has_unverified_account()
+        _ensure_login_active(adapter)
+        if unverified_account:
+            raise AccountLoginConflict(
+                "Reconnect or forget the account with an unverified identity before adding another one."
+            )
         adapter._expected_login_account_id = me.id
         try:
             await repo.create_user(
@@ -400,7 +393,6 @@ async def _finalize_login_locked(adapter):
                     session_string=session_string,
                     telegram_id=me.id,
                     is_premium=is_premium,
-                    autoread_bots="",
                 )
             )
         except sqlite3.IntegrityError as error:
@@ -412,6 +404,7 @@ async def _finalize_login_locked(adapter):
     _ensure_login_active(adapter)
     adapter._expected_login_account_id = me.id
     current_app.saved_account_labels[account.account_id] = username
+    current_app.combined_snapshots.clear()
     await adapter.activate_login(
         session_string, is_current=lambda: _login_is_active(adapter)
     )
@@ -419,9 +412,7 @@ async def _finalize_login_locked(adapter):
     logger.info("auth_login_completed", premium=is_premium)
 
     if current_app.pending_account_id == account.account_id:
-        start_account_jobs(account)
+        account.start_jobs()
         current_app.pending_account_id = None
     else:
-        account.managed_tasks.create(
-            get_rule_service().run_startup_scan(adapter), "startup_scan"
-        )
+        account.schedule_startup_scan()

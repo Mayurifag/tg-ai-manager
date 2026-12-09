@@ -576,6 +576,7 @@ const composerText = document.getElementById("composer-text");
 const composerSend = document.getElementById("composer-send");
 const composerTarget = document.getElementById("composer-target");
 const composerCancel = document.getElementById("composer-cancel");
+const composerStatus = document.getElementById("composer-status");
 let replyTarget = null;
 let replyButton = null;
 let sendPending = false;
@@ -649,6 +650,11 @@ function selectComposerTarget(button) {
 }
 
 if (composer) {
+  function showSendStatus(message) {
+    composerStatus.textContent = message;
+    composerStatus.hidden = !message;
+  }
+
   composerCancel.addEventListener("click", () => clearComposerTarget(true));
   composerText.addEventListener("input", () => {
     if (refreshAfterDraft && !composerText.value) refreshChatWhenReady();
@@ -675,26 +681,33 @@ if (composer) {
       return;
     sendPending = true;
     updateComposerAvailability();
+    showSendStatus(isChannel ? "Sending comment…" : "Sending message…");
     try {
-      await requestOk(`/api/chat/${chatId}/messages`, {
+      const response = await requestOk(`/api/chat/${chatId}/messages`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        signal: AbortSignal.timeout(35_000),
         body: JSON.stringify({
           text,
           topic_id: topicId,
           reply_to: replyTarget,
         }),
       });
+      if ((await response.json()).status !== "sent")
+        throw new Error("Missing delivery confirmation");
       composerText.value = "";
       composerText.style.height = "";
       clearComposerTarget();
-      showToast(isChannel ? "Comment queued" : "Message queued");
+      showSendStatus("");
+      showToast(isChannel ? "Comment sent" : "Message sent");
     } catch (error) {
-      console.error("Failed to queue message", error);
-      showToast(
-        error?.status
+      showSendStatus(
+        error?.code === "not_sent" ||
+          (error?.status >= 400 &&
+            error.status < 500 &&
+            ![408, 409].includes(error.status))
           ? error.message
-          : "Could not confirm whether the message was queued. Check before retrying.",
+          : "Could not confirm delivery. Check Telegram before retrying.",
       );
     } finally {
       sendPending = false;
@@ -1303,17 +1316,6 @@ document.addEventListener("tg:event", (e) => {
     )
   )
     return;
-
-  if (data.type === "message_sent") {
-    showToast(isChannel ? "Comment sent" : "Message sent");
-    return;
-  }
-  if (data.type === "message_failed") {
-    showToast(
-      data.text_plain || data.text || "Telegram could not send the message.",
-    );
-    return;
-  }
 
   const msgId = data.message_model?.id;
   if (

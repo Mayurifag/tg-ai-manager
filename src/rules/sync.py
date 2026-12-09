@@ -46,11 +46,11 @@ async def import_rules_from_remote(
     url: str,
     user_repo: SqliteUserRepository,
     *,
-    expected_account_id: int | None = None,
+    expected_account_id: int | None,
     token: str | None = None,
     is_current: Callable[[], bool] | None = None,
     ai_policy_change: Callable[[], AbstractContextManager[None]],
-    user_id: int = 1,
+    user_id: int,
 ) -> int:
     """Replace local rules only after validating the entire export."""
     raise_if_cancelled()

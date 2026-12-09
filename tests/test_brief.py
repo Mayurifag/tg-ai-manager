@@ -15,11 +15,13 @@ from telethon import errors, types
 from src.adapters.telegram.brief_history import BriefHistory
 from src.application.interactors import ChatInteractor
 from src.brief.extraction import Evidence, Fact
+from src.brief.scan import BriefScans
 from src.brief.store import BriefStore
 from src.domain.models import Chat, ChatType, Message
 from src.infrastructure.logging import get_logger
 from src.infrastructure.tasks import BackgroundTasks
 from src.web import create_app, run_migrations
+from src.web.events import EventBroadcaster
 
 NOW = datetime.now(UTC)
 PEER = 42
@@ -87,12 +89,25 @@ class PrivateBrief(unittest.IsolatedAsyncioTestCase):
         app.before_serving_funcs.clear()
         app.after_serving_funcs.clear()
         app.brief_store = BriefStore(db_path)
-        app.managed_tasks = BackgroundTasks(get_logger(__name__))
-        self.addAsyncCleanup(app.managed_tasks.shutdown)
+        app.user_repo = SimpleNamespace(get_user=self.get_user)
+        self.account = app.accounts[1] = SimpleNamespace(
+            account_id=1,
+            brief_store=app.brief_store,
+            user_repo=app.user_repo,
+            brief_scans=BriefScans(),
+            brief_ai_lock=asyncio.Lock(),
+            brief_ai_retry={},
+            login_lock=app.login_lock,
+            shutdown_event=asyncio.Event(),
+            _account_transition_depth=0,
+            _account_transition_revision=0,
+            events=EventBroadcaster(prefix="/accounts/1"),
+            managed_tasks=BackgroundTasks(get_logger(__name__)),
+            rule_service=SimpleNamespace(get_effective_rules=self.empty_rules),
+        )
+        self.addAsyncCleanup(self.account.managed_tasks.shutdown)
         self.telegram = FixtureTelegram()
         self.set_account(1)
-        app.rule_service = SimpleNamespace(get_effective_rules=self.empty_rules)
-        app.user_repo = SimpleNamespace(get_user=self.get_user)
         self.client = app.test_client()
         self.gemini_factory = self.enterContext(
             patch("src.web.routes.brief.GeminiJSON", return_value=self)
@@ -119,8 +134,8 @@ class PrivateBrief(unittest.IsolatedAsyncioTestCase):
         async def open_history(peer, check, check_cooldown):
             return await BriefHistory.open(self.telegram, peer, check, check_cooldown)
 
-        app = self.app
-        app.tg_adapter = SimpleNamespace(
+        account = self.account
+        account.tg_adapter = SimpleNamespace(
             verified_account_id=id,
             account_token=f"account-{id}",
             is_connected=lambda: True,
@@ -130,7 +145,7 @@ class PrivateBrief(unittest.IsolatedAsyncioTestCase):
             display_name="Fixture",
             profile_avatar_id=None,
         )
-        app.chat_interactor = ChatInteractor(app.tg_adapter, None)
+        account.chat_interactor = ChatInteractor(account.tg_adapter, None)
 
     @staticmethod
     async def get_chat(id):
@@ -149,7 +164,7 @@ class PrivateBrief(unittest.IsolatedAsyncioTestCase):
 
     async def get_user(self, _):
         return SimpleNamespace(
-            telegram_id=self.app.tg_adapter.verified_account_id,
+            telegram_id=self.account.tg_adapter.verified_account_id,
         )
 
     async def test_scan_uses_the_global_gemini_configuration(self):
@@ -174,10 +189,10 @@ class PrivateBrief(unittest.IsolatedAsyncioTestCase):
 
     async def api(self, path, *, body=None, status=200, token=None, peer=PEER):
         response = await self.client.open(
-            f"/api/chat/{peer}/brief" + path,
+            f"/accounts/1/api/chat/{peer}/brief" + path,
             method="GET" if body is None else "POST",
             headers={
-                "X-Account-Token": token or self.app.tg_adapter.account_token,
+                "X-Account-Token": token or self.account.tg_adapter.account_token,
                 "X-Requested-With": "XMLHttpRequest",
             },
             json=body,
@@ -197,9 +212,9 @@ class PrivateBrief(unittest.IsolatedAsyncioTestCase):
     async def test_scan_events_notify_only_this_chat_at_start_and_after_checkpoint(
         self,
     ):
-        same_chat = self.app.events.subscribe(PEER)
-        other_chat = self.app.events.subscribe(99)
-        topic = self.app.events.subscribe(PEER, topic_id=1)
+        same_chat = self.account.events.subscribe(PEER)
+        other_chat = self.account.events.subscribe(99)
+        topic = self.account.events.subscribe(PEER, topic_id=1)
         self.telegram.messages[10] = telegram_message(10, "I live in Lyon")
         release = asyncio.Event()
 
@@ -389,7 +404,7 @@ class PrivateBrief(unittest.IsolatedAsyncioTestCase):
 
     async def test_drafts_before_scan_and_after_account_switch(self):
         self.telegram.messages[10] = telegram_message(10, "Want to try the pool?")
-        page = await self.client.get(f"/chat/{PEER}")
+        page = await self.client.get(f"/accounts/1/chat/{PEER}")
         self.assertEqual(page.status_code, 200)
         self.assertIn('id="private-brief"', await page.get_data(as_text=True))
         await self.api("/profile", body={"city": "Private entry"})
@@ -484,7 +499,7 @@ class PrivateBrief(unittest.IsolatedAsyncioTestCase):
             return ["Which pool?", "Maybe!", "Not today", "What time?", "I'll check."]
 
         self.respond = respond
-        streams = [self.app.events.subscribe(peer) for peer in (PEER, 99)]
+        streams = [self.account.events.subscribe(peer) for peer in (PEER, 99)]
         await self.api("/drafts", body={}, status=429)
         await self.api("/drafts", body={}, status=429)
         for stream in streams:
@@ -501,10 +516,10 @@ class PrivateBrief(unittest.IsolatedAsyncioTestCase):
             (1, 99), "Telegram requested a pause.", 90
         )
         response = await self.client.post(
-            "/api/chat/99/brief/scan",
+            "/accounts/1/api/chat/99/brief/scan",
             json={},
             headers={
-                "X-Account-Token": self.app.tg_adapter.account_token,
+                "X-Account-Token": self.account.tg_adapter.account_token,
                 "X-Requested-With": "XMLHttpRequest",
             },
         )
@@ -560,7 +575,9 @@ class PrivateBrief(unittest.IsolatedAsyncioTestCase):
             return ["It's nice", "Pretty good", "I like it", "It's fine", "Great!"]
 
         self.respond = suggest
-        same_chat, other_chat = [self.app.events.subscribe(peer) for peer in (PEER, 99)]
+        same_chat, other_chat = [
+            self.account.events.subscribe(peer) for peer in (PEER, 99)
+        ]
         async with asyncio.TaskGroup() as group, asyncio.timeout(3):
             pending = group.create_task(self.api("/drafts", body={}, status=409))
             await started.wait()
@@ -716,7 +733,9 @@ class PrivateBrief(unittest.IsolatedAsyncioTestCase):
     async def test_scan_flood_wait_publishes_only_to_the_affected_chat(self):
         self.telegram.messages[10] = telegram_message(10, "Let's play chess")
         get_messages = self.telegram.get_messages
-        same_chat, other_chat = [self.app.events.subscribe(peer) for peer in (PEER, 99)]
+        same_chat, other_chat = [
+            self.account.events.subscribe(peer) for peer in (PEER, 99)
+        ]
 
         async def read(peer, **params):
             if params.get("reverse"):
@@ -742,7 +761,7 @@ class PrivateBrief(unittest.IsolatedAsyncioTestCase):
         await self.api("/scan", body={}, status=429)
 
     async def test_scan_history_lookup_flood_wait_persists_before_returning(self):
-        stream = self.app.events.subscribe(PEER)
+        stream = self.account.events.subscribe(PEER)
         with patch.object(
             self.telegram,
             "get_entity",
@@ -781,7 +800,7 @@ class PrivateBrief(unittest.IsolatedAsyncioTestCase):
             await self.api("/scan", body={}, status=202)
 
     async def test_draft_history_flood_wait_blocks_scan_without_marking_it_failed(self):
-        stream = self.app.events.subscribe(PEER)
+        stream = self.account.events.subscribe(PEER)
         with patch.object(
             self.telegram,
             "get_entity",
@@ -839,7 +858,7 @@ class PrivateBrief(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(history.await_args.kwargs, {"ids": [1]})
 
     async def test_profile_flood_wait_reaches_scan_and_blocks_profile_retries(self):
-        stream = self.app.events.subscribe(PEER)
+        stream = self.account.events.subscribe(PEER)
         with patch.object(
             self.telegram,
             "get_entity",
@@ -866,7 +885,9 @@ class PrivateBrief(unittest.IsolatedAsyncioTestCase):
         loop = asyncio.get_running_loop()
         committed = asyncio.Event()
         release = Event()
-        same_chat, other_chat = [self.app.events.subscribe(peer) for peer in (PEER, 99)]
+        same_chat, other_chat = [
+            self.account.events.subscribe(peer) for peer in (PEER, 99)
+        ]
 
         @contextmanager
         def hold_after_commit():
@@ -914,7 +935,7 @@ class PrivateBrief(unittest.IsolatedAsyncioTestCase):
 
         self.respond = respond
         (fact,) = (await self.scan())["facts"]
-        stream = self.app.events.subscribe(PEER)
+        stream = self.account.events.subscribe(PEER)
         source_path = f"/source/{fact['id']}/10"
         with patch.object(
             self.telegram,
@@ -934,7 +955,7 @@ class PrivateBrief(unittest.IsolatedAsyncioTestCase):
             lookup.assert_awaited_once()
 
     async def test_empty_memory_flood_wait_defers_peer_verification_until_expiry(self):
-        stream = self.app.events.subscribe(PEER)
+        stream = self.account.events.subscribe(PEER)
         with patch.object(
             self.telegram,
             "get_entity",
@@ -980,7 +1001,7 @@ class PrivateBrief(unittest.IsolatedAsyncioTestCase):
 
     async def test_peer_verification_stops_between_telegram_calls_on_flood_wait(self):
         resolving, release = asyncio.Event(), asyncio.Event()
-        stream = self.app.events.subscribe(PEER)
+        stream = self.account.events.subscribe(PEER)
         get_input_entity = self.telegram.get_input_entity
 
         async def resolve(peer):
@@ -1015,7 +1036,7 @@ class PrivateBrief(unittest.IsolatedAsyncioTestCase):
 
     async def test_peer_verification_rechecks_after_the_route_preflight(self):
         opening, release = asyncio.Event(), asyncio.Event()
-        adapter = self.app.tg_adapter
+        adapter = self.account.tg_adapter
         open_history = adapter.open_brief_history
         get_input_entity = self.telegram.get_input_entity
 
@@ -1142,7 +1163,7 @@ class PrivateBrief(unittest.IsolatedAsyncioTestCase):
 
     async def test_clear_during_scan_lookup_keeps_a_late_telegram_flood_wait(self):
         started, release = asyncio.Event(), asyncio.Event()
-        stream = self.app.events.subscribe(PEER)
+        stream = self.account.events.subscribe(PEER)
         get_entity = self.telegram.get_entity
 
         async def lookup(peer):
