@@ -20,6 +20,9 @@ class Rule:
     config: Dict[str, Any] = field(default_factory=dict)
     created_at: datetime = field(default_factory=datetime.now)
     updated_at: datetime = field(default_factory=datetime.now)
+    chat_name: str | None = None
+    topic_name: str | None = None
+    missing_since: str | None = None
 
 
 @dataclass(frozen=True)

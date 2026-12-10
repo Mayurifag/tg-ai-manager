@@ -9,10 +9,11 @@ from src.container import (
     _get_tg_adapter,
     account_check,
     get_account,
+    get_chat_interactor,
     get_rule_service,
     get_user_repo,
 )
-from src.domain.errors import AccountChanged, InheritedRuleError
+from src.domain.errors import AccountChanged, InheritedRuleError, TelegramUnavailable
 from src.rules.models import RuleType
 from src.rules.sync import RulesImportError, import_rules_from_remote
 from src.infrastructure.logging import get_logger
@@ -128,6 +129,23 @@ async def reset_account():
     return jsonify({"status": "ok"})
 
 
+async def rule_names(chat_id: int, topic_id: int | None, enabled: bool):
+    if not enabled:
+        return None, None
+    interactor = get_chat_interactor()
+    check = account_check()
+    chat = topic = None
+    try:
+        chat = await interactor.get_chat(chat_id)
+        check()
+        if topic_id is not None:
+            topic = await interactor.get_forum_topic(chat_id, topic_id)
+    except TelegramUnavailable:
+        pass
+    check()
+    return chat.name if chat else None, topic.name if topic else None
+
+
 @settings_bp.post("/api/rules/autoread/toggle", defaults={"kind": RuleType.AUTOREAD})
 @settings_bp.post(
     "/api/rules/ai_autoread/toggle", defaults={"kind": RuleType.AI_AUTOREAD}
@@ -136,7 +154,12 @@ async def reset_account():
 async def set_rule(kind: RuleType):
     parse = parse_autoreact_config if kind == RuleType.AUTOREACT else parse_toggle_rule
     body = parse(await request.get_json())
-    rule = await get_rule_service().set_rule(rule_type=kind, **body)
+    chat_name, topic_name = await rule_names(
+        body["chat_id"], body["topic_id"], body["enabled"]
+    )
+    rule = await get_rule_service().set_rule(
+        rule_type=kind, chat_name=chat_name, topic_name=topic_name, **body
+    )
     return jsonify(
         status="ok",
         enabled=bool(rule),
@@ -148,7 +171,10 @@ async def set_rule(kind: RuleType):
 async def api_apply_autoread_all_topics():
     rule_service = get_rule_service()
     body = parse_apply_all_topics(await request.get_json())
-    await rule_service.rule_repo.set_forum_autoread(body["forum_id"], body["enabled"])
+    chat_name, _ = await rule_names(body["forum_id"], None, body["enabled"])
+    await rule_service.rule_repo.set_forum_autoread(
+        body["forum_id"], body["enabled"], chat_name=chat_name
+    )
     return jsonify({"status": "ok"})
 
 
@@ -225,6 +251,8 @@ async def api_export_rules():
             "chat_id": rule.chat_id,
             "topic_id": rule.topic_id,
             "config": rule.config,
+            "chat_name": rule.chat_name,
+            "topic_name": rule.topic_name,
         }
         for rule in all_rules
     ]
@@ -298,6 +326,9 @@ async def api_get_all_rules():
                 "rule_type": rule.rule_type.value,
                 "config": rule.config,
                 "topic_id": rule.topic_id,
+                "chat_name": rule.chat_name,
+                "topic_name": rule.topic_name,
+                "missing_since": rule.missing_since,
             }
         )
     return jsonify(grouped)

@@ -897,6 +897,9 @@ class RuleService:
         rule_type: RuleType,
         enabled: bool,
         config: Optional[Dict[str, Any]] = None,
+        *,
+        chat_name: str | None = None,
+        topic_name: str | None = None,
     ) -> Optional[Rule]:
         guard = (
             self.ai_policy_change(chat_id)
@@ -905,7 +908,13 @@ class RuleService:
         )
         with guard:
             return await self.rule_repo.set_scope(
-                chat_id, topic_id, rule_type, enabled, config
+                chat_id,
+                topic_id,
+                rule_type,
+                enabled,
+                config,
+                chat_name=chat_name,
+                topic_name=topic_name,
             )
 
     async def simulate_process_message(

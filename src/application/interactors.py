@@ -3,7 +3,7 @@ import math
 import secrets
 import time
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from typing import Any, Dict, List, Optional
 from weakref import WeakValueDictionary
@@ -84,9 +84,12 @@ class ChatInteractor:
         self,
         repository: TelethonAdapter,
         action_repo: ValkeyActionRepository,
+        *,
+        observe_dialogs: Callable[[int, dict[int, str]], Awaitable[None]] | None = None,
     ):
         self.repository = repository
         self.action_repo = action_repo
+        self.observe_dialogs = observe_dialogs
         self._chat_snapshots = ChatSnapshots[tuple[List[Chat], int]]()
         self._chat_list: Optional[tuple[float, List[Chat]]] = None
         self._chat_list_revision = 0
@@ -268,6 +271,14 @@ class ChatInteractor:
                         check()
                         if generation != self._chat_list_generation:
                             continue
+                        if self.observe_dialogs and repository.verified_account_id:
+                            await self.observe_dialogs(
+                                repository.verified_account_id,
+                                {chat.id: chat.name for chat in chats},
+                            )
+                            check()
+                            if generation != self._chat_list_generation:
+                                continue
                         self._chat_list = (time.monotonic(), chats)
                         self._chat_list_scan_revision = revision
                         self._chat_scan_retry_at = 0.0

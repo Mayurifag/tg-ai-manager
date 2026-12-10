@@ -210,9 +210,19 @@ async def _do_sync(
             "chat_id",
             "topic_id",
             "config",
+            "chat_name",
+            "topic_name",
         }:
             raise ValueError("Invalid rule")
         chat_id, topic_id = raw.get("chat_id"), raw.get("topic_id")
+        for key in ("chat_name", "topic_name"):
+            name = raw.get(key)
+            if name is not None and (
+                not isinstance(name, str) or not name.strip() or len(name) > 1024
+            ):
+                raise ValueError("Invalid rule name")
+        if topic_id is None and raw.get("topic_name") is not None:
+            raise ValueError("Unexpected topic name")
         if type(chat_id) is not int or chat_id == 0 or not -(2**63) <= chat_id < 2**63:
             raise ValueError("Invalid chat ID")
         if topic_id is not None and (
@@ -245,6 +255,8 @@ async def _do_sync(
                 chat_id=chat_id,
                 topic_id=topic_id,
                 config=config,
+                chat_name=raw.get("chat_name"),
+                topic_name=raw.get("topic_name"),
             )
         )
 

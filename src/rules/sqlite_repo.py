@@ -1,5 +1,5 @@
 import json
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, Dict, List, Optional
 
 from src.infrastructure.db import BaseSqliteRepository
@@ -37,6 +37,9 @@ class SqliteRuleRepository(BaseSqliteRepository):
             config=self._parse_config(row["config"], row["id"]),
             created_at=datetime.fromisoformat(row["created_at"]),
             updated_at=datetime.fromisoformat(row["updated_at"]),
+            chat_name=row["chat_name"],
+            topic_name=row["topic_name"],
+            missing_since=row["missing_since"],
         )
         if rule.rule_type == RuleType.AUTOREACT:
             try:
@@ -59,6 +62,9 @@ class SqliteRuleRepository(BaseSqliteRepository):
         rule_type: RuleType,
         enabled: bool,
         config: dict | None = None,
+        *,
+        chat_name: str | None = None,
+        topic_name: str | None = None,
     ) -> Optional[Rule]:
         def _set():
             with self._connect() as conn:
@@ -72,10 +78,23 @@ class SqliteRuleRepository(BaseSqliteRepository):
                         else "NOTHING"
                     )
                     conn.execute(
-                        "INSERT INTO rules (user_id, rule_type, chat_id, topic_id, config, created_at, updated_at) "
-                        f"VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO {on_conflict}",
-                        (*scope, json.dumps(config or {}), now, now),
+                        "INSERT INTO rules (user_id, rule_type, chat_id, topic_id, config, created_at, updated_at, chat_name, topic_name) "
+                        f"VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO {on_conflict}",
+                        (
+                            *scope,
+                            json.dumps(config or {}),
+                            now,
+                            now,
+                            chat_name,
+                            topic_name,
+                        ),
                     )
+                    if chat_name or topic_name:
+                        conn.execute(
+                            "UPDATE rules SET chat_name = coalesce(chat_name, ?), topic_name = coalesce(topic_name, ?) "
+                            "WHERE user_id = ? AND rule_type = ? AND chat_id = ? AND topic_id IS ?",
+                            (chat_name, topic_name, *scope),
+                        )
                 else:
                     if (
                         topic_id is not None
@@ -101,31 +120,45 @@ class SqliteRuleRepository(BaseSqliteRepository):
 
         return await self._execute(_set)
 
-    async def set_forum_autoread(self, chat_id: int, enabled: bool) -> None:
+    async def set_forum_autoread(
+        self, chat_id: int, enabled: bool, *, chat_name: str | None = None
+    ) -> None:
+        if enabled:
+            await self.set_scope(
+                chat_id, None, RuleType.AUTOREAD, True, chat_name=chat_name
+            )
+            return
+
         def _set():
             with self._connect() as conn:
-                conn.execute("BEGIN IMMEDIATE")
-                if enabled:
-                    now = datetime.now().isoformat()
-                    conn.execute(
-                        "INSERT INTO rules (user_id, rule_type, chat_id, topic_id, config, created_at, updated_at) "
-                        "VALUES (?, ?, ?, NULL, ?, ?, ?) ON CONFLICT DO NOTHING",
-                        (
-                            self.user_id,
-                            RuleType.AUTOREAD.value,
-                            chat_id,
-                            "{}",
-                            now,
-                            now,
-                        ),
-                    )
-                else:
-                    conn.execute(
-                        "DELETE FROM rules WHERE user_id = ? AND chat_id = ? AND rule_type = ?",
-                        (self.user_id, chat_id, RuleType.AUTOREAD.value),
-                    )
+                conn.execute(
+                    "DELETE FROM rules WHERE user_id = ? AND chat_id = ? AND rule_type = ?",
+                    (self.user_id, chat_id, RuleType.AUTOREAD.value),
+                )
 
         await self._execute(_set)
+
+    async def observe_dialogs(self, telegram_id: int, names: dict[int, str]) -> None:
+        def _observe():
+            with self._connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                now = datetime.now(UTC).isoformat()
+                rows = conn.execute(
+                    "SELECT r.id, r.chat_id, r.chat_name, r.missing_since FROM rules r "
+                    "JOIN users u ON u.id = r.user_id WHERE u.id = ? AND u.telegram_id = ?",
+                    (self.user_id, telegram_id),
+                ).fetchall()
+                for row in rows:
+                    chat_id = row["chat_id"]
+                    name = row["chat_name"] or names.get(chat_id) or None
+                    missing = None if chat_id in names else row["missing_since"] or now
+                    if (name, missing) != (row["chat_name"], row["missing_since"]):
+                        conn.execute(
+                            "UPDATE rules SET chat_name = ?, missing_since = ? WHERE id = ?",
+                            (name, missing, row["id"]),
+                        )
+
+        await self._execute(_observe)
 
     async def get_by_chat_and_topic(
         self, chat_id: int, topic_id: Optional[int] = None
@@ -134,7 +167,7 @@ class SqliteRuleRepository(BaseSqliteRepository):
             with self._connect() as conn:
                 cursor = conn.execute(
                     """
-                    SELECT id, user_id, rule_type, chat_id, topic_id, config, created_at, updated_at
+                    SELECT *
                     FROM rules
                     WHERE user_id = ? AND chat_id = ? AND (topic_id = ? OR topic_id IS NULL)
                     ORDER BY topic_id DESC NULLS LAST
@@ -151,7 +184,7 @@ class SqliteRuleRepository(BaseSqliteRepository):
                 kind = rule_type.value if rule_type is not None else None
                 cursor = conn.execute(
                     """
-                    SELECT id, user_id, rule_type, chat_id, topic_id, config, created_at, updated_at
+                    SELECT *
                     FROM rules
                     WHERE user_id = ? AND (? IS NULL OR rule_type = ?)
                     ORDER BY chat_id ASC, topic_id ASC NULLS FIRST

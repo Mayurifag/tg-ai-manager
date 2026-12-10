@@ -294,6 +294,9 @@ function buildRuleItemHTML(rule, chatId) {
     `Delete ${rule.rule_type} rule for ${scope}`,
   );
   const deleteState = ruleDeleteStates.get(String(rule.id));
+  const savedName = [rule.chat_name, rule.topic_name]
+    .filter(Boolean)
+    .join(" / ");
   const deleteStateAttributes = deleteState
     ? ` aria-disabled="true"${deleteState === "pending" ? ' aria-busy="true"' : ""}`
     : "";
@@ -303,12 +306,15 @@ function buildRuleItemHTML(rule, chatId) {
   return `
         <div class="rule-item" data-rule-id="${rule.id}">
             <span class="rule-type-badge badge-${window.TG.escapeHtml(rule.rule_type)}">${window.TG.escapeHtml(rule.rule_type)}</span>
-            <div class="rule-detail">${detail}</div>
+            <div class="rule-detail">${savedName ? `<div>Saved name: ${window.TG.escapeHtml(savedName)}</div>` : ""}${detail}</div>
             ${deleteBtn}
         </div>`;
 }
 
 function buildGroupHTML(chatId, data) {
+  const rules = [...data.chat_rules, ...Object.values(data.topics).flat()];
+  const savedName = rules.find((rule) => rule.chat_name)?.chat_name;
+  const missing = rules.find((rule) => rule.missing_since)?.missing_since;
   const chatRulesHTML = data.chat_rules
     .map((rule) => buildRuleItemHTML(rule, chatId))
     .join("");
@@ -327,11 +333,12 @@ function buildGroupHTML(chatId, data) {
             <a href="${window.TG.accountPath("/chat/")}${window.TG.escapeHtml(chatId)}" class="rg-header" title="Open Chat">
                 <div class="rg-avatar">?</div>
                 <div class="rg-info">
-                    <div class="rg-name">Chat ID: ${window.TG.escapeHtml(chatId)}</div>
+                    <div class="rg-name">${window.TG.escapeHtml(savedName || `Chat ID: ${chatId}`)}</div>
                     <div class="rg-type rg-loading">Loading info...</div>
                 </div>
                 <div style="font-size:0.8rem;color:#555;">ID: ${window.TG.escapeHtml(chatId)}</div>
             </a>
+            ${missing ? `<div>Missing from this account’s dialog list since ${window.TG.escapeHtml(new Date(missing).toLocaleString())}.</div>` : ""}
             ${chatRulesHTML ? `<div class="rule-list">${chatRulesHTML}</div>` : ""}
             ${topicsHTML ? `<div class="rule-list" style="padding-top:0;">${topicsHTML}</div>` : ""}
         </div>`;

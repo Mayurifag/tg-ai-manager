@@ -73,7 +73,11 @@ class AccountRuntime:
             gemini_api_key=settings.GEMINI_API_KEY,
             gemini_model=settings.GEMINI_MODEL,
         )
-        self.chat_interactor = ChatInteractor(self.tg_adapter, self.action_repo)
+        self.chat_interactor = ChatInteractor(
+            self.tg_adapter,
+            self.action_repo,
+            observe_dialogs=self.rule_service.rule_repo.observe_dialogs,
+        )
         self.managed_tasks = BackgroundTasks(logger)
         self.event_bus = EventBus()
 

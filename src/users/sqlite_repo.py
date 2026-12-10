@@ -179,8 +179,8 @@ class SqliteUserRepository(BaseSqliteRepository):
                 conn.execute("DELETE FROM rules WHERE user_id = ?", (user_id,))
                 for rule in rules:
                     conn.execute(
-                        "INSERT INTO rules (user_id, rule_type, chat_id, topic_id, config, created_at, updated_at) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        "INSERT INTO rules (user_id, rule_type, chat_id, topic_id, config, created_at, updated_at, chat_name, topic_name) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         (
                             user_id,
                             rule.rule_type.value,
@@ -189,6 +189,8 @@ class SqliteUserRepository(BaseSqliteRepository):
                             json.dumps(rule.config),
                             rule.created_at.isoformat(),
                             rule.updated_at.isoformat(),
+                            rule.chat_name,
+                            rule.topic_name,
                         ),
                     )
                 if fields:
