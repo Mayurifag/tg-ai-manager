@@ -1,8 +1,12 @@
 import asyncio
+import re
 import time
 
-from quart import Blueprint, abort, current_app, jsonify, render_template, request
+from quart import Blueprint, abort, jsonify, render_template
 
+from src.ai.prompts import prompt
+from src.brief.drafts import valid_text
+from src.brief.scan import BriefUnavailable
 from src.application.interactors import (
     CHAT_PAGE_SIZE,
     MAX_CHAT_PAGE_SIZE,
@@ -11,6 +15,7 @@ from src.application.chat_snapshots import ChatSnapshotExpired
 from src.domain.errors import AccountChanged, LogUnavailable, ReactionBlocked
 from src.domain.models import ChatType
 from src.container import (
+    current_app,
     account_check,
     account_path,
     get_action_repo,
@@ -21,14 +26,18 @@ from src.infrastructure.telegram_queue import WriteQueueFull
 from src.infrastructure.logging import get_logger
 from src.infrastructure.tasks import gather_owned, run_with_task_deadline
 from src.requests import (
+    request,
     BadRequest,
     optional_int,
     parse_mark_read,
     parse_reaction,
     parse_send_message,
     query_values,
+    reject_unknown,
+    require_body,
 )
 from src.rules.models import RuleType
+from src.web.routes.brief import account_gemini, brief_unavailable, gemini_scope
 
 chat_bp = Blueprint("chat", __name__)
 logger = get_logger(__name__)
@@ -193,7 +202,7 @@ async def _chat_page(chat_id: int, topic_id: int | None):
     if not chat:
         abort(404)
 
-    rules = await rule_service.get_effective_rules(chat_id, topic_id)
+    rules = await rule_service.rule_repo.get_effective_rules(chat_id, topic_id)
     check()
     autoread_rule = rules.get(RuleType.AUTOREAD)
     ai_autoread_rule = rules.get(RuleType.AI_AUTOREAD)
@@ -219,7 +228,11 @@ async def _chat_page(chat_id: int, topic_id: int | None):
         brief_enabled=brief_enabled,
         transcript_revision=transcript_revision,
         autoread_enabled=bool(autoread_rule),
-        ai_autoread_enabled=bool(ai_autoread_rule),
+        ai_provider=ai_autoread_rule.config.get("provider", "gemini")
+        if ai_autoread_rule
+        else "off",
+        decisions_available=bool(rule_service.openai_api_key),
+        voice_polish=bool(rule_service.gemini_api_key and rule_service.gemini_model),
         autoread_inherited=bool(
             topic_id and autoread_rule and autoread_rule.topic_id is None
         ),
@@ -258,6 +271,44 @@ async def api_chat_history(chat_id: int):
     )
     check()
     return jsonify({"html": html_content, "count": len(messages)})
+
+
+@chat_bp.post("/api/voice/polish")
+async def polish_voice():
+    app, _, account_id, check = gemini_scope()
+    body = require_body(await request.get_json())
+    reject_unknown(body, {"text"})
+    text = body.get("text")
+    if not valid_text(text, 8000):
+        raise BadRequest("Expected a transcript of up to 8,000 characters.")
+    try:
+        async with account_gemini(app, account_id, check) as gemini:
+            result = await gemini.generate_json(
+                {"transcript": text},
+                prompt("voice_polish"),
+                {
+                    "type": "OBJECT",
+                    "properties": {"text": {"type": "STRING"}},
+                    "required": ["text"],
+                },
+                max_tokens=8192,
+            )
+    except BriefUnavailable as error:
+        return await brief_unavailable(error)
+    except TimeoutError:
+        return jsonify(error="Gemini did not respond. Try again."), 503
+    check()
+    if (
+        not isinstance(result, dict)
+        or set(result) != {"text"}
+        or not valid_text(result["text"], 10000)
+    ):
+        return jsonify(error="Gemini returned an invalid transcript."), 502
+    polished = result["text"].strip()
+    numbers = re.compile(r"[+−-]?\d+(?:[.,:/-]\d+)*")
+    if numbers.findall(text) != numbers.findall(polished):
+        return jsonify(error="Gemini changed a number. Kept the original."), 502
+    return jsonify(text=polished)
 
 
 @chat_bp.route("/api/chat/<int(signed=True):chat_id>/read", methods=["POST"])

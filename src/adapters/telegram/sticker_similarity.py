@@ -38,7 +38,7 @@ def thumbnail_hash(data: bytes) -> int | None:
             canvas.alpha_composite(
                 art, ((SAMPLE_SIDE - art.width) // 2, (SAMPLE_SIDE - art.height) // 2)
             )
-            pixels = canvas.convert("L").get_flattened_data()
+            pixels = canvas.convert("L").tobytes()
     except UnidentifiedImageError, OSError, Image.DecompressionBombError:
         return None
     # Omit the DC coefficient so uniform brightness changes do not dominate.

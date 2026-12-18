@@ -19,6 +19,7 @@ from src.adapters.telegram.sticker_catalog import belongs
 from src.adapters.telegram.sticker_rpc import StickerError
 from src.adapters.telegram.stickers import StickerWorkspace
 from src.infrastructure.telegram_queue import TelegramWriteQueue
+from src.users.models import User
 from tests.sticker_fixture import BASE_ID, FakeTelegram, art, fixture_app
 
 
@@ -354,11 +355,12 @@ class StickerThumbnails(unittest.IsolatedAsyncioTestCase):
                 with self.subTest(mode=mode):
                     path = f"/accounts/1/api/stickers/art/{pack}/{doc}/{mode}"
                     original = artwork[doc]
-                    artwork[doc] = original[:-10]
-                    partial = await client.get(path, headers=headers)
+                    for incomplete in (original[:-10], b""):
+                        artwork[doc] = incomplete
+                        partial = await client.get(path, headers=headers)
+                        self.assertEqual(partial.status_code, 503)
                     artwork[doc] = original
                     complete = await client.get(path, headers=headers)
-                    self.assertEqual(partial.status_code, 404)
                     self.assertEqual(await complete.get_data(), original)
 
     async def test_expired_reference_does_not_break_another_sources_artwork(self):
@@ -739,11 +741,11 @@ class StickerThumbnails(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(fake.counts["GetStickerSetRequest"], 1)
 
-    async def test_refresh_does_not_reuse_pending_cover_lookup(self):
-        for direct in (False, True):
+    async def test_refresh_does_not_reuse_pending_pack_lookup(self):
+        for lookup in ("cover", "direct", "preview"):
             for rename in (False, True):
-                with self.subTest(direct=direct, rename=rename):
-                    await self.check_pending_lookup(direct, rename)
+                with self.subTest(lookup=lookup, rename=rename):
+                    await self.check_pending_lookup(lookup, rename)
 
     async def test_recent_refresh_keeps_newest_list(self):
         for artwork in (False, True):
@@ -796,7 +798,7 @@ class StickerThumbnails(unittest.IsolatedAsyncioTestCase):
                 (await client.get(art_path, headers=headers)).status_code, 404
             )
 
-    async def check_pending_lookup(self, direct, rename):
+    async def check_pending_lookup(self, lookup, rename):
         started, release = asyncio.Event(), asyncio.Event()
 
         class DelayedTelegram(FakeTelegram):
@@ -818,14 +820,17 @@ class StickerThumbnails(unittest.IsolatedAsyncioTestCase):
         headers = {"X-Account-Token": app.accounts[1].tg_adapter.account_token}
         packs = "/accounts/1/api/stickers/packs"
         cover = f"/accounts/1/api/stickers/art/{pack}/display"
+        preview = f"/accounts/1/api/stickers/pack/{fake.packs[pack].short_name}"
         async with app.test_app(), asyncio.timeout(5):
             self.assertEqual(
                 (await client.get(packs, headers=headers)).status_code, 200
             )
             old = asyncio.create_task(
                 app.accounts[1].tg_adapter.stickers._catalog.load(str(pack))
-                if direct
-                else client.get(cover, headers=headers)
+                if lookup == "direct"
+                else client.get(
+                    preview if lookup == "preview" else cover, headers=headers
+                )
             )
             try:
                 await started.wait()
@@ -848,7 +853,7 @@ class StickerThumbnails(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(old.done())
             finally:
                 release.set()
-                if direct:
+                if lookup == "direct":
                     with self.assertRaisesRegex(
                         StickerError, "Pack changed while loading"
                     ):
@@ -864,6 +869,48 @@ class StickerThumbnails(unittest.IsolatedAsyncioTestCase):
 
 
 class StickerFollowUps(unittest.IsolatedAsyncioTestCase):
+    async def test_video_save_rejects_replaced_and_auto_deleting_sources(self):
+        fake = FakeTelegram(count=1)
+        document = tl.Document(BASE_ID, 1, b"ref", None, "video/mp4", 4096, 1, [])
+        message = tl.Message(
+            7, tl.PeerUser(42), media=tl.MessageMediaDocument(document=document)
+        )
+        fake.get_input_entity = AsyncMock(return_value=tl.InputPeerUser(42, 1))
+        fake.get_messages = AsyncMock(return_value=[message])
+        app = fixture_app(fake)
+        app.user_repo.get_user = AsyncMock(return_value=User(id=1))
+        workspace = app.accounts[1].tg_adapter.stickers
+        headers = {
+            "X-Account-Token": workspace.token,
+            "X-Requested-With": "XMLHttpRequest",
+        }
+        client = app.test_client()
+        async with app.test_app():
+            for selected_id, ttl, reason in (
+                (BASE_ID - 1, None, "changed"),
+                (BASE_ID, 86400, "disappearing"),
+            ):
+                message.ttl_period = ttl
+                response = await client.post(
+                    "/accounts/1/api/stickers/message/42/7/video",
+                    headers=headers,
+                    json=dict(
+                        document_id=str(selected_id),
+                        start=0,
+                        duration=1,
+                        emoji="🙂",
+                        title="Clip",
+                        slug="clip",
+                    ),
+                )
+                self.assertEqual(response.status_code, 202)
+                op = workspace.operation((await response.get_json())["id"])
+                await op.task
+                self.assertEqual(op.state, "failed")
+                self.assertIn(reason, op.message)
+            self.assertFalse(fake.uploaded)
+            self.assertEqual(fake.counts["upload_file"], 0)
+
     async def test_rejected_install_can_be_retried_but_timeout_cannot(self):
         for ambiguous in (False, True):
             with self.subTest(ambiguous=ambiguous):
@@ -969,6 +1016,76 @@ class StickerOperations(unittest.IsolatedAsyncioTestCase):
     def entries(self, source, count=3):
         return [(str(source), doc_id) for doc_id in self.fake.grouped[source][:count]]
 
+    def video_sticker(self):
+        old = self.fake.grouped[self.owned][1]
+        self.fake.docs[old].mime_type = "video/webm"
+        return old
+
+    async def save_video(self, replace_id=None):
+        clip = b"new clip", tl.DocumentAttributeVideo(1, 512, 512), None
+        with (
+            patch(
+                "src.adapters.telegram.sticker_copy.clip_from_message",
+                return_value=clip,
+            ),
+            patch("src.adapters.telegram.sticker_copy.load_video_document"),
+        ):
+            return await self.run_operation(
+                "video",
+                chat_id=42,
+                message_id=7,
+                document_id=BASE_ID,
+                start=0,
+                duration=1,
+                emoji="🙂",
+                destination=str(self.owned),
+                title=None,
+                slug=None,
+                remember_sticker=AsyncMock(),
+                auto_install=True,
+                replace_id=replace_id,
+            )
+
+    async def test_video_replacement_forgets_only_the_old_sticker(self):
+        old = self.video_sticker()
+        retained = self.fake.recent.copy()
+        self.fake.recent.insert(1, old)
+        self.fake.favorites = [old]
+        self.fake.land_timeout = "SaveRecentStickerRequest"
+        op = await self.save_video(old)
+        self.assertEqual(op.state, "done", op.message)
+        self.assertNotEqual(self.fake.grouped[self.owned][1], old)
+        recent = await self.workspace.items("recent")
+        self.assertEqual([item["id"] for item in recent], [str(i) for i in retained])
+        self.assertEqual(self.fake.favorites, [old])
+        self.assertEqual(self.fake.counts["SaveRecentStickerRequest"], 1)
+        self.assertNotIn("Could not", op.message)
+
+    async def test_video_save_skips_removal_when_no_recent_sticker_was_replaced(self):
+        old = self.video_sticker()
+        self.fake.recent.append(old)
+        saved = await self.save_video()
+        self.assertEqual(saved.state, "done", saved.message)
+        self.fake.fail_at = "ReplaceStickerRequest"
+        rejected = await self.save_video(old)
+        self.assertEqual(rejected.state, "failed")
+        self.assertIn(old, self.fake.recent)
+        self.fake.recent.remove(old)
+        replaced = await self.save_video(old)
+        self.assertEqual(replaced.state, "done", replaced.message)
+        self.assertEqual(self.fake.counts["SaveRecentStickerRequest"], 0)
+
+    async def test_recent_failure_preserves_successful_video_replacement(self):
+        old = self.video_sticker()
+        self.fake.recent.append(old)
+        self.fake.fail_at = "SaveRecentStickerRequest"
+        op = await self.save_video(old)
+        self.assertEqual(op.state, "done", op.message)
+        self.assertIn("replaced", op.message)
+        self.assertIn("Recent", op.message)
+        self.assertIsNone(op.retry)
+        self.assertEqual(self.fake.counts["ReplaceStickerRequest"], 1)
+
     def copy_parameters(self):
         return dict(
             entries=self.entries(self.source),
@@ -1066,6 +1183,33 @@ class StickerOperations(unittest.IsolatedAsyncioTestCase):
         self.assertIn("order changed", op.message)
         self.assertEqual(self.fake.counts["ReorderStickerSetsRequest"], 0)
 
+    async def test_unavailable_verification_after_pack_change_is_uncertain(self):
+        read = self.fake.__call__
+
+        async def fail_after_change(fake, request):
+            if fake.counts[mutation]:
+                raise OSError("Temporary read failure")
+            return await read(request)
+
+        self.enterContext(patch.object(FakeTelegram, "__call__", fail_after_change))
+        before = self.fake.installed.copy()
+        mutation = "ReorderStickerSetsRequest"
+        reordered = await self.run_operation(
+            "reorder",
+            source="installed",
+            before=before,
+            order=before[::-1],
+            moved=before[0],
+        )
+        self.assertEqual(self.fake.installed, before[::-1])
+        self.assertEqual(reordered.state, "uncertain")
+        self.assertEqual(self.fake.counts[mutation], 1)
+        mutation = "ToggleStickerSetsRequest"
+        removed = await self.run_operation("uninstall", sources=[str(self.source)])
+        self.assertNotIn(self.source, self.fake.installed)
+        self.assertEqual(removed.state, "uncertain")
+        self.assertEqual(self.fake.counts[mutation], 1)
+
     async def test_partial_copy_and_install_failure(self):
         self.fake.fail_at = "AddStickerToSetRequest"
         partial = await self.run_operation("copy", **self.copy_parameters())
@@ -1138,14 +1282,9 @@ class StickerOperations(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((added.result["copied"], added.result["duplicates"]), (2, 1))
         self.assertEqual(len(self.fake.grouped[self.owned]), 5)
 
+    @patch("src.adapters.telegram.sticker_catalog.COLLECTION_CACHE_LIMIT", 1)
     async def test_scan_artwork_survives_collection_eviction(self):
-        self.workspace.retire()
-        await self.workspace.close()
-        await self.media.close()
-        self.fake = fake = FakeTelegram(count=34)
-        self.media = MediaManager(fake)
-        self.workspace = StickerWorkspace(fake, self.media, self.queue)
-        fake.delay = 0
+        fake = self.fake
         packs = fake.installed
         first, second = fake.grouped[packs[0]][:2]
         for pack in packs:

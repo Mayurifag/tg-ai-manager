@@ -9,8 +9,11 @@ Messages
 {% endblock %}
 
 {% block head_extra %}
+<link rel="stylesheet" href="/static/css/video-cutout.css?t={{ 'static/css/video-cutout.css' | asset_version }}">
 <link rel="stylesheet" href="/static/css/chat_styles.css?t={{ 'static/css/chat_styles.css' | asset_version }}">
 <link rel="stylesheet" href="/static/css/post.css?t={{ 'static/css/post.css' | asset_version }}">
+<link rel="stylesheet" href="/static/css/voice.css?t={{ 'static/css/voice.css' | asset_version }}">
+<link rel="stylesheet" href="/static/css/video-sticker.css?t={{ 'static/css/video-sticker.css' | asset_version }}">
 {% if brief_enabled %}<link rel="stylesheet" href="/static/css/brief.css?t={{ 'static/css/brief.css' | asset_version }}">{% endif %}
 {% endblock %}
 
@@ -51,11 +54,14 @@ Messages
             <span class="status-indicator status-{{ autoreact_status }}" id="autoreact-indicator" aria-hidden="true"></span>
         </button>
 
-        <button type="button" class="action-item" id="btn-toggle-ai-autoread" title="{{ 'Inherited from forum; disable the forum rule first' if ai_autoread_inherited else 'Toggle AI Autoread' }}" aria-pressed="{{ 'true' if ai_autoread_enabled else 'false' }}">
-            <span class="icon">🤖</span>
-            <span class="label">AI Read{% if ai_autoread_inherited %} (forum){% endif %}</span>
-            <span class="status-indicator {{ 'on' if ai_autoread_enabled else 'off' }}" aria-hidden="true"></span>
-        </button>
+        <label class="action-item" for="ad-read-provider">
+            <span class="label">Auto-read ads{% if ai_autoread_inherited %} (forum){% endif %}</span>
+            <select id="ad-read-provider" {% if ai_autoread_inherited %}disabled title="Inherited from forum"{% endif %}>
+                <option value="off" {% if ai_provider == 'off' %}selected{% endif %}>Off</option>
+                <option value="gemini" {% if ai_provider == 'gemini' %}selected{% endif %}>Gemini</option>
+                <option value="decisions" {% if ai_provider == 'decisions' %}selected{% endif %} {% if not decisions_available %}disabled{% endif %}>OpenAI Decisions{% if not decisions_available %} (no API key){% endif %}</option>
+            </select>
+        </label>
 
         <button type="button" class="action-item" id="btn-read-chat" title="Mark All Read">
             <span class="icon">✅</span>
@@ -80,7 +86,7 @@ Messages
 {% set can_send = (chat.type.value in ['group', 'channel'] and not topic_id) or (chat.type.value == 'forum' and topic_id) %}
 {% if brief_enabled %}<button type="button" id="brief-toggle" class="brief-button" aria-controls="private-brief" aria-expanded="false">Brief</button>{% endif %}
 <div id="loading-indicator" class="history-status" role="status" aria-live="polite" hidden>Loading older messages…</div>
-<div class="messages-container" id="messages-container" data-channel="{{ 'true' if chat.type.value == 'channel' else 'false' }}" data-can-send="{{ 'true' if can_send else 'false' }}">
+<div class="messages-container" id="messages-container" data-channel="{{ 'true' if chat.type.value == 'channel' else 'false' }}" data-can-send="{{ 'true' if can_send else 'false' }}"{% if decisions_available %} data-decisions-available{% endif %}>
     {% include "chat/transcript.html.j2" %}
 </div>
 
@@ -89,7 +95,7 @@ Messages
     <p id="composer-refresh" role="status" hidden>Live history needs a refresh. Your draft is still here. History will refresh after you send or clear it.</p>
     <p id="composer-status" role="status" hidden></p>
     <div id="composer-target" class="composer-target" hidden>
-        <div>
+        <div role="status">
             <strong id="composer-target-label"></strong>
             <span id="composer-target-text"></span>
         </div>
@@ -177,6 +183,61 @@ Messages
     </div>
 </dialog>
 
+<dialog id="video-sticker-dialog" class="video-sticker-editor" aria-labelledby="video-sticker-title" aria-describedby="video-sticker-intro">
+    <form>
+        <header class="video-sticker-header">
+            <h3 id="video-sticker-title">Make video sticker</h3>
+            <p id="video-sticker-intro">Choose up to 3 seconds. The sticker has no sound.</p>
+            <button type="button" class="video-sticker-close" aria-label="Close video sticker dialog">&times;</button>
+        </header>
+        <fieldset class="video-sticker-fields">
+            <fieldset id="video-sticker-timeline" class="clip-timeline">
+                <video id="video-sticker-player" aria-label="Selected clip" playsinline muted></video>
+                <div class="clip-readout">
+                    <output for="clip-position clip-length"></output>
+                    <button type="button" class="clip-play">Pause</button>
+                </div>
+                <label>Clip position
+                    <input type="range" id="clip-position" name="start" min="0" max="0" step="0.1" value="0">
+                </label>
+                <label>Clip length
+                    <input type="range" id="clip-length" name="duration" min="0.1" max="3" step="0.1" value="3">
+                </label>
+                <p id="video-sticker-preview-status" role="status"></p>
+            </fieldset>
+            <label class="video-sticker-emoji">Emoji
+                <input type="text" name="emoji" value="🙂" maxlength="32" required>
+            </label>
+            <label class="video-sticker-destination">Save to
+                <select name="destination" aria-describedby="video-sticker-packs"><option value="">New sticker pack</option></select>
+            </label>
+            <p id="video-sticker-packs" role="status" hidden></p>
+            <fieldset id="video-sticker-target" class="video-sticker-preview" disabled hidden>
+                <label>Sticker to replace
+                    <select name="sticker" required><option value="">Choose a video sticker</option></select>
+                </label>
+                <p id="video-sticker-target-status" role="status"></p>
+                <video id="video-sticker-original" aria-label="Current sticker" playsinline muted loop controls hidden></video>
+            </fieldset>
+            <fieldset class="video-sticker-new-pack" id="video-sticker-new-pack">
+                <label>Pack title
+                    <input type="text" name="title" maxlength="64" required>
+                </label>
+                <label>Pack link name
+                    <input type="text" name="slug" pattern="[A-Za-z][A-Za-z0-9_]{0,63}" maxlength="64" placeholder="my_video_stickers" required aria-describedby="video-sticker-slug-help">
+                </label>
+                <p id="video-sticker-slug-help">Start with a letter. Use English letters, digits, or single underscores.</p>
+            </fieldset>
+            <p>Anyone with the pack link can see its stickers. Nothing is posted to this chat.</p>
+        </fieldset>
+        <footer class="video-sticker-footer">
+            <p id="video-sticker-status" role="status" hidden></p>
+            <button type="submit" class="video-sticker-primary">Save sticker</button>
+            <a class="video-sticker-primary" id="video-sticker-open" target="_blank" rel="noopener noreferrer" hidden>Open pack in Telegram</a>
+        </footer>
+    </form>
+</dialog>
+
 {% endblock %}
 
 {% block scripts %}
@@ -185,10 +246,22 @@ Messages
         chatId: {{ chat_id | string | tojson }},
         topicId: {{ topic_id if topic_id is not none else 'null' }},
         snapshot: {{ transcript_revision | tojson }},
+        voiceWorker: {{ ("/static/js/voice-worker.js?t=" ~ ("static/js/voice-worker.js" | asset_version)) | tojson }},
+        voicePolish: {{ voice_polish | default(false) | tojson }},
         isChannel: {{ 'true' if chat.type.value == 'channel' else 'false' }}
     };
 </script>
 <script defer src="/static/js/chat.js?t={{ 'static/js/chat.js' | asset_version }}"></script>
+<script type="module" src="/static/js/chat-media.js?t={{ 'static/js/chat-media.js' | asset_version }}"></script>
+<script type="module" src="/static/js/chat-voice.js?t={{ 'static/js/chat-voice.js' | asset_version }}"></script>
+<script type="importmap">
+{"imports": {
+    "/static/js/video-cutout.js": {{ ("/static/js/video-cutout.js?t=" ~ ("static/js/video-cutout.js" | asset_version)) | tojson }},
+    "/static/js/stickers-api.js": {{ ("/static/js/stickers-api.js?t=" ~ ("static/js/stickers-api.js" | asset_version)) | tojson }},
+    "/static/js/sticker-timeline.js": {{ ("/static/js/sticker-timeline.js?t=" ~ ("static/js/sticker-timeline.js" | asset_version)) | tojson }}
+}}
+</script>
 <script type="module" src="/static/js/chat-sticker-pack.js?t={{ 'static/js/chat-sticker-pack.js' | asset_version }}"></script>
+<script type="module" src="/static/js/chat-sticker-video.js?t={{ 'static/js/chat-sticker-video.js' | asset_version }}"></script>
 {% if brief_enabled %}<script defer src="/static/js/brief.js?t={{ 'static/js/brief.js' | asset_version }}"></script>{% endif %}
 {% endblock %}

@@ -8,9 +8,15 @@ from src.adapters.telegram.sticker_catalog import StickerCatalog
 from src.adapters.telegram.sticker_copy import Replacement, StickerCopy
 from src.adapters.telegram.sticker_edits import StickerEdits
 from src.adapters.telegram.sticker_media import StickerMedia
-from src.adapters.telegram.sticker_rpc import StickerError, StickerRPC, Uncertain
+from src.adapters.telegram.sticker_rpc import (
+    StickerError,
+    StickerReadUnavailable,
+    StickerRPC,
+    Uncertain,
+)
 from src.adapters.telegram.sticker_similarity import scan_duplicates
-from src.domain.errors import AccountChanged
+from src.adapters.telegram.sticker_video import clip_from_message
+from src.domain.errors import AccountChanged, TelegramUnavailable
 from src.infrastructure.logging import get_logger
 from src.infrastructure.tasks import run_media_prefetch
 
@@ -48,6 +54,8 @@ class StickerWorkspace:
         self.token = secrets.token_urlsafe(18)
         self._closed = False
         self._operations = {}
+        self._preview_lock = asyncio.Lock()
+        self._clip = partial(clip_from_message, media)
         self._prefetch_task = None
         self._prefetch_after = 0.0
         rpc = StickerRPC(client, queue, self.check)
@@ -57,6 +65,7 @@ class StickerWorkspace:
         copies = StickerCopy(self._catalog, self._media, rpc, edits)
         self._actions = {
             "copy": copies.copy,
+            "video": partial(copies.create_from_video, media),
             "finish_copy": copies.finish,
             "edit": edits.edit,
             "install": edits.install,
@@ -126,6 +135,17 @@ class StickerWorkspace:
     async def preview(self, ref):
         return await self._read(self._catalog.preview(ref))
 
+    async def video_preview(self, **clip):
+        if self._preview_lock.locked():
+            raise StickerReadUnavailable(
+                "Another sticker preview is loading. Try again shortly."
+            )
+        async with self._preview_lock:
+            data, _, seconds = await self._read(
+                self._clip(Operation("preview"), **clip)
+            )
+            return data, seconds
+
     async def artwork(self, source, doc_id, mode):
         if doc_id is None:
             async with self._media.grid_downloads:
@@ -166,10 +186,22 @@ class StickerWorkspace:
             await self._actions[op.kind](op, **args)
             op.state = "done"
         except asyncio.CancelledError:
-            op.state, op.message = "canceled", "Duplicate scan canceled."
+            op.state, op.message = (
+                "canceled",
+                "Duplicate scan canceled."
+                if op.kind == "scan"
+                else "Operation canceled.",
+            )
             raise
         except Uncertain as error:
             op.state, op.message = "uncertain", str(error)
+        except TelegramUnavailable as error:
+            op.state = "failed"
+            op.message = (
+                f"Telegram requires a wait of {error.retry_after}s. Try again after the wait."
+                if error.retry_after
+                else "Could not load the video from Telegram. Try again later."
+            )
         except StickerError as error:
             op.state, op.message = "failed", str(error)
         except Exception as error:

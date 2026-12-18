@@ -22,9 +22,12 @@ class _ExceptionPrivacyFilter(logging.Filter):
         ):
             return True
         exception = record.exc_info[1] if record.exc_info else None
-        category = type(exception).__name__ if exception is not None else "unknown"
-        record.msg = "%s failure (%s)"
-        record.args = (self._source, category)
+        if exception is None:
+            record.msg = "%s %s (details hidden)"
+            record.args = (self._source, record.levelname)
+        else:
+            record.msg = "%s failure (%s)"
+            record.args = (self._source, type(exception).__name__)
         record.exc_info = None
         record.exc_text = None
         record.stack_info = None

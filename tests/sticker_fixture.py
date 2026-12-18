@@ -188,9 +188,9 @@ class FakeTelegram:
         match req:
             case api.messages.UploadMediaRequest():
                 raw = self.uploaded.pop(req.media.file.id)
-                return tl.MessageMediaDocument(
-                    document=self.document(self.new_id(), raw)
-                )
+                doc = self.document(self.new_id(), raw)
+                doc.mime_type = req.media.mime_type
+                return tl.MessageMediaDocument(document=doc)
             case api.stickers.CreateStickerSetRequest():
                 pack_id = self.new_id()
                 self.packs[pack_id] = tl.StickerSet(
@@ -203,6 +203,13 @@ class FakeTelegram:
             case api.stickers.AddStickerToSetRequest():
                 pack_id = self.set_id(req.stickerset)
                 self.append(pack_id, req.sticker)
+                return self.details(pack_id)
+            case api.stickers.ReplaceStickerRequest():
+                pack_id = sticker_attr(self.docs[req.sticker.id]).stickerset.id
+                order = self.grouped[pack_id]
+                index = order.index(req.sticker.id)
+                self.append(pack_id, req.new_sticker)
+                order[index] = order.pop()
                 return self.details(pack_id)
             case api.messages.InstallStickerSetRequest():
                 self.installed.append(self.set_id(req.stickerset))
@@ -245,7 +252,10 @@ class FakeTelegram:
     def append(self, pack_id, item):
         # Telegram may assign a different ID when attaching the uploaded document.
         doc_id = self.new_id()
-        self.document(doc_id, self.full[item.document.id], pack_id, emoji=item.emoji)
+        doc = self.document(
+            doc_id, self.full[item.document.id], pack_id, emoji=item.emoji
+        )
+        doc.mime_type = self.docs[item.document.id].mime_type
         self.grouped[pack_id].append(doc_id)
 
     def state(self):

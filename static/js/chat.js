@@ -51,53 +51,90 @@ function markToggleUnconfirmed(button, indicator, error) {
   showToast(button.title);
 }
 
-function bindRuleToggle(button, ruleType, label) {
-  if (!button) return;
-  button.addEventListener("click", async () => {
-    const indicator = button.querySelector(".status-indicator");
-    const wasEnabled = indicator.classList.contains("on");
-    const newState = !wasEnabled;
-
-    indicator.classList.toggle("on", newState);
-    indicator.classList.toggle("off", !newState);
-    button.setAttribute("aria-pressed", String(newState));
-    button.disabled = true;
-    let unconfirmed = false;
-
-    try {
-      await requestOk(`/api/rules/${ruleType}/toggle`, {
+const autoreadBtn = document.getElementById("btn-toggle-autoread");
+const copyTopicsBtn = document.getElementById("btn-apply-topics");
+async function updateAutoread(event) {
+  const allTopics = event.currentTarget === copyTopicsBtn;
+  if (allTopics && !confirm("Enable autoread for ALL topics in this forum?"))
+    return;
+  const indicator = autoreadBtn.querySelector(".status-indicator");
+  const wasEnabled = indicator.classList.contains("on");
+  const enabled = allTopics || !wasEnabled;
+  autoreadBtn.disabled = true;
+  if (copyTopicsBtn) copyTopicsBtn.disabled = true;
+  let unconfirmed = false;
+  try {
+    await requestOk(
+      `/api/rules/autoread/${allTopics ? "apply_all" : "toggle"}`,
+      {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(
+          allTopics
+            ? { forum_id: chatId, enabled }
+            : { chat_id: chatId, topic_id: topicId, enabled },
+        ),
+      },
+    );
+    indicator.classList.toggle("on", enabled);
+    indicator.classList.toggle("off", !enabled);
+    autoreadBtn.setAttribute("aria-pressed", String(enabled));
+    if (allTopics && !wasEnabled) {
+      autoreadBtn.querySelector(".label").textContent = "Autoread (forum)";
+      autoreadBtn.title = "Inherited from forum; disable the forum rule first";
+    }
+    showToast(
+      allTopics
+        ? "Applied to all topics"
+        : `Autoread ${enabled ? "Enabled" : "Disabled"}`,
+    );
+  } catch (error) {
+    if (["invalid_request", "inherited_rule"].includes(error.code))
+      showToast(error.message);
+    else {
+      unconfirmed = true;
+      markToggleUnconfirmed(autoreadBtn, indicator, error);
+    }
+  } finally {
+    autoreadBtn.disabled = unconfirmed;
+    if (copyTopicsBtn) copyTopicsBtn.disabled = unconfirmed;
+  }
+}
+autoreadBtn.addEventListener("click", updateAutoread);
+copyTopicsBtn?.addEventListener("click", updateAutoread);
+
+const adProvider = document.getElementById("ad-read-provider");
+if (adProvider) {
+  let saved = adProvider.value;
+  adProvider.addEventListener("change", async () => {
+    const provider = adProvider.value;
+    adProvider.disabled = true;
+    try {
+      await requestOk("/api/rules/ai_autoread/toggle", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           chat_id: chatId,
           topic_id: topicId,
-          enabled: newState,
+          enabled: provider !== "off",
+          ...(provider === "off" ? {} : { config: { provider } }),
         }),
       });
-      showToast(`${label} ${newState ? "Enabled" : "Disabled"}`);
-    } catch (e) {
-      console.error(e);
-      if (["invalid_request", "inherited_rule"].includes(e?.code)) {
-        indicator.classList.toggle("on", wasEnabled);
-        indicator.classList.toggle("off", !wasEnabled);
-        button.setAttribute("aria-pressed", String(wasEnabled));
-        showToast(e.message);
+      saved = provider;
+      adProvider.disabled = false;
+      showToast("Ad auto-read updated");
+    } catch (error) {
+      if (["invalid_request", "inherited_rule"].includes(error.code)) {
+        adProvider.value = saved;
+        adProvider.disabled = error.code === "inherited_rule";
+        showToast(error.message);
       } else {
-        unconfirmed = true;
-        markToggleUnconfirmed(button, indicator, e);
+        adProvider.selectedIndex = -1;
+        showToast("Could not confirm the ad rule. Reload to check.");
       }
-    } finally {
-      button.disabled = unconfirmed;
     }
   });
 }
-
-const autoreadBtn = document.getElementById("btn-toggle-autoread");
-const aiAutoreadBtn = document.getElementById("btn-toggle-ai-autoread");
-bindRuleToggle(autoreadBtn, "autoread", "Autoread");
-bindRuleToggle(aiAutoreadBtn, "ai_autoread", "AI Autoread");
 
 const markReadBtn = document.getElementById("btn-read-chat");
 if (markReadBtn) {
@@ -126,31 +163,6 @@ if (markReadBtn) {
         markReadBtn.style.opacity = "1";
         markReadBtn.disabled = false;
       }, 500);
-    }
-  });
-}
-
-const copyTopicsBtn = document.getElementById("btn-apply-topics");
-if (copyTopicsBtn) {
-  copyTopicsBtn.addEventListener("click", async () => {
-    if (!confirm("Enable autoread for ALL topics in this forum?")) return;
-
-    copyTopicsBtn.style.opacity = "0.5";
-    try {
-      await requestOk("/api/rules/autoread/apply_all", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({ forum_id: chatId, enabled: true }),
-      });
-      showToast("Applied to all topics");
-    } catch (e) {
-      showToast(
-        "Could not confirm whether the topic rules were applied. Refresh and check before retrying.",
-      );
-    } finally {
-      copyTopicsBtn.style.opacity = "1";
     }
   });
 }
@@ -199,7 +211,7 @@ arModal.addEventListener("close", () => {
   closeUserDropdown();
   if (!arOpenButton.disabled) arOpenButton.focus();
   else
-    [autoreadBtn, aiAutoreadBtn, markReadBtn]
+    [autoreadBtn, adProvider, markReadBtn]
       .find((btn) => btn && !btn.disabled)
       ?.focus();
 });
@@ -288,7 +300,8 @@ async function loadArSettings() {
     arModal.setAttribute("aria-busy", "false");
     if (autoreactStateUnconfirmed) return;
     console.error("Failed to load AR settings", e);
-    showToast("Failed to load Autoreact settings");
+    document.getElementById("autoreact-status").textContent =
+      "Failed to load Autoreact settings. Reopen this dialog to retry.";
   }
 }
 
@@ -337,8 +350,6 @@ async function loadUsers() {
     )
       throw new Error("Invalid authors response");
     availableUsers = data.authors;
-    renderUserDropdown();
-    renderUserDisplay();
     usersLoaded = true;
   } catch (e) {
     if (generation !== usersLoadGeneration) return;
@@ -418,19 +429,24 @@ function renderUserDropdown() {
   });
 }
 
-window.toggleUserDropdown = function () {
+window.toggleUserDropdown = async function () {
   if (isChannel) return;
   const dd = document.getElementById("user-dropdown");
   if (!dd.hidden) {
     closeUserDropdown();
     return;
   }
-  loadUsers();
   dd.hidden = false;
   dd.classList.add("show");
   document
     .getElementById("user-dropdown-toggle")
     .setAttribute("aria-expanded", "true");
+  if (!usersLoaded) {
+    await loadUsers();
+    if (dd.hidden || !usersLoaded) return;
+    renderUserDisplay();
+  }
+  renderUserDropdown();
 };
 
 function toggleUser(uid) {
@@ -579,6 +595,7 @@ const composerCancel = document.getElementById("composer-cancel");
 const composerStatus = document.getElementById("composer-status");
 let replyTarget = null;
 let replyButton = null;
+let replyDeleted = false;
 let sendPending = false;
 let refreshAfterDraft = false;
 
@@ -603,7 +620,7 @@ function updateComposerAvailability() {
   if (!composer) return;
   const enabled = !sendPending && (!isChannel || replyTarget !== null);
   composerText.disabled = !enabled;
-  composerSend.disabled = !enabled;
+  composerSend.disabled = !enabled || replyDeleted;
   composerCancel.disabled = sendPending;
   composer.setAttribute("aria-busy", String(sendPending));
 }
@@ -613,12 +630,16 @@ function clearComposerTarget(restoreFocus = false) {
   const previousButton = replyButton;
   replyTarget = null;
   replyButton = null;
+  replyDeleted = false;
   composerTarget.hidden = true;
   composerText.placeholder = isChannel
     ? "Select a post to comment on"
     : "Write a message";
   updateComposerAvailability();
-  if (restoreFocus && previousButton?.isConnected) previousButton.focus();
+  if (restoreFocus) {
+    if (previousButton?.isConnected) previousButton.focus();
+    else if (!composerText.disabled) composerText.focus();
+  }
 }
 
 function selectComposerTarget(button) {
@@ -626,7 +647,12 @@ function selectComposerTarget(button) {
   const id = Number(
     isChannel ? button.dataset.commentId : button.dataset.replyId,
   );
-  if (!Number.isSafeInteger(id) || id <= 0) return;
+  if (
+    !Number.isSafeInteger(id) ||
+    id <= 0 ||
+    recentMessageChanges.get(id) === null
+  )
+    return;
   const row = button.closest(".message-row");
   const sender = row.classList.contains("outgoing")
     ? "your message"
@@ -639,6 +665,7 @@ function selectComposerTarget(button) {
       ?.textContent.trim() || "Attachment";
   replyTarget = id;
   replyButton = button;
+  replyDeleted = false;
   document.getElementById("composer-target-label").textContent = isChannel
     ? "Comment on post"
     : `Reply to ${sender}`;
@@ -677,8 +704,13 @@ if (composer) {
   composer.addEventListener("submit", async (event) => {
     event.preventDefault();
     const text = composerText.value;
-    if (sendPending || !text.trim() || (isChannel && replyTarget === null))
+    if (composerSend.disabled || !text.trim()) return;
+    if (!navigator.onLine) {
+      showSendStatus(
+        "Not sent. Your draft is here. Send it when you’re back online.",
+      );
       return;
+    }
     sendPending = true;
     updateComposerAvailability();
     showSendStatus(isChannel ? "Sending comment…" : "Sending message…");
@@ -1235,6 +1267,73 @@ window.debugProcessMessage = async function (el, msgId) {
   }
 };
 
+container.addEventListener("click", async (event) => {
+  const button = event.target.closest("[data-run-decisions]");
+  if (!button || button.hasAttribute("aria-disabled")) return;
+  button.setAttribute("aria-disabled", "true");
+  button.textContent = "Checking…";
+  try {
+    const response = await requestOk("/api/debug/decisions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        chat_id: chatId,
+        msg_id: button.dataset.runDecisions,
+        revision: button.dataset.revision ?? "",
+        topic_id: topicId,
+      }),
+    });
+    const result = await response.json();
+    applyAdCheck(result);
+    showToast(`Decisions: ${result.label}`);
+  } catch (error) {
+    showToast(error.message || "Could not confirm the Decisions check.");
+  } finally {
+    button.textContent = "Check with Decisions";
+    button.removeAttribute("aria-disabled");
+  }
+});
+
+function applyAdCheck(data) {
+  eventVersion++;
+  prefetchedHistory = null;
+  const target = document.getElementById(`msg-${data.message_id}`);
+  const row = target?.closest(".message-row, .service-message-row");
+  const part =
+    row?.querySelector(`[data-message-id="${data.message_id}"]`) || row;
+  if (
+    !row ||
+    part.dataset.deleted ||
+    (part.dataset.editDate || "") !== data.edit_date ||
+    (part.dataset.editedTextHash ?? null) !== data.edited_text_hash
+  )
+    return;
+  const badge =
+    row.querySelector(
+      `[data-check-id="${data.message_id}"][data-provider="${data.provider}"]`,
+    ) || document.createElement("span");
+  badge.className = "ad-check";
+  badge.dataset.checkId = data.message_id;
+  badge.dataset.provider = data.provider;
+  badge.title = data.title;
+  badge.textContent = data.label;
+  if (data.provider === "decisions" && !data.retryable) {
+    const button = row.querySelector(
+      `[data-run-decisions="${data.message_id}"]`,
+    );
+    if (button) {
+      if (button === document.activeElement) {
+        row.tabIndex = -1;
+        row.focus({ preventScroll: true });
+      }
+      button.remove();
+    }
+  }
+  const time = row.querySelector("time.time");
+  if (time) time.before(badge);
+  else row.querySelector(".service-message-bubble")?.append(badge);
+}
+
 function renderReactions(target, msgId, reactions) {
   const albumIndex = target.dataset.albumIndex;
   let html = "";
@@ -1274,6 +1373,7 @@ document.addEventListener("tg:event", (e) => {
     return;
   }
   if (data.type === "transcript_snapshot") {
+    window.TG_CHAT.snapshot = data.snapshot;
     const nearBottom = nearLatest();
     eventVersion++;
     allLoaded = false;
@@ -1286,6 +1386,10 @@ document.addEventListener("tg:event", (e) => {
     return;
   }
   if (data.chat_id !== chatId) return;
+  if (data.type === "ad_check") {
+    applyAdCheck(data);
+    return;
+  }
   if (data.type === "read_failed")
     showToast(
       data.text_plain || "Read was not confirmed. Refresh before retrying.",
@@ -1417,7 +1521,17 @@ document.addEventListener("tg:event", (e) => {
     keepReplyPreview(msgRow, replacement, data);
     replaceEditedRow(msgRow, replacement, msgId);
   } else if (data.type === "deleted" && msgId != null) {
-    if (replyTarget === msgId) clearComposerTarget();
+    if (replyTarget === msgId) {
+      replyDeleted = true;
+      replyButton = null;
+      document.getElementById("composer-target-label").textContent = isChannel
+        ? "Post deleted"
+        : "Reply target deleted";
+      document.getElementById("composer-target-text").textContent = isChannel
+        ? "Select another post to comment."
+        : "Choose another message or cancel the reply.";
+      updateComposerAvailability();
+    }
     rememberMessageUpdate(recentMessageChanges, msgId, null);
     pendingMessageReactions.delete(msgId);
     const msgRow = messageRow(container, msgId);
@@ -1432,6 +1546,10 @@ document.addEventListener("tg:event", (e) => {
         deleted.classList.add("album-item-deleted");
         const caption = msgRow.querySelector(".text");
         if (caption) caption.hidden = true;
+        msgRow.querySelector(`[data-run-decisions="${msgId}"]`)?.remove();
+        msgRow
+          .querySelectorAll(`[data-check-id="${msgId}"]`)
+          .forEach((badge) => badge.remove());
         if (msgRow.dataset.id === String(msgId)) {
           msgRow
             .querySelectorAll(`[data-msg-id="${msgId}"]`)

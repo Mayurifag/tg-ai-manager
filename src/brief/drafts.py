@@ -1,4 +1,5 @@
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
+from typing import TypeGuard
 import re
 import unicodedata
 
@@ -29,7 +30,7 @@ def text_payload(message: BriefMessage, limit: int | None = None) -> dict:
     }
 
 
-def valid_text(value, limit: int) -> bool:
+def valid_text(value, limit: int) -> TypeGuard[str]:
     return (
         isinstance(value, str)
         and 0 < len(value) <= limit
@@ -38,10 +39,9 @@ def valid_text(value, limit: int) -> bool:
     )
 
 
-async def draft_context(history, target_id: int | None) -> dict | None:
-    before = target_id + 1 if target_id and target_id < 2**31 - 1 else 0
-    recent = await history.recent(before=before)
-    if not recent or (target_id is not None and recent[0].id != target_id):
+async def draft_context(history) -> dict | None:
+    recent = await history.recent()
+    if not recent:
         return None
     target = recent[0]
     exchange = recent[1:17]
@@ -70,7 +70,7 @@ async def draft_context(history, target_id: int | None) -> dict | None:
 
 async def draft_batches(
     gemini, context: dict, *, can_retry: Callable[[], Awaitable[bool]]
-) -> AsyncIterator[list[str]]:
+) -> AsyncGenerator[list[str]]:
     def has_both_scripts(text: str) -> bool:
         return bool(CYRILLIC.search(text) and LATIN_PHRASE.search(text))
 

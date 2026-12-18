@@ -5,14 +5,13 @@ import sqlite3
 from quart import (
     Blueprint,
     after_this_request,
-    current_app,
     jsonify,
     redirect,
     render_template,
-    request,
 )
 from telethon import utils
 from telethon.errors import (
+    FloodPremiumWaitError,
     FloodWaitError,
     PasswordHashInvalidError,
     ServerError,
@@ -21,6 +20,7 @@ from telethon.errors import (
 
 from src.adapters.telegram.query_errors import unavailable
 from src.container import (
+    current_app,
     _get_tg_adapter,
     account_path,
     get_account,
@@ -36,6 +36,7 @@ from src.infrastructure.tasks import (
 )
 from src.users.models import User
 from src.requests import (
+    request,
     BadRequest,
     optional_empty_json_body,
     parse_password,
@@ -137,12 +138,14 @@ async def qr_start():
                         }
                     ), 409
             current_app.combined_snapshots.clear()
-            adapter = await get_account().restart_login()
+            account = get_account()
+            adapter = await account.restart_login()
+            replacement_token = adapter.account_token
 
             @after_this_request
             async def include_replacement_token(response):
                 if response.status_code >= 400:
-                    response.headers["X-Account-Token"] = adapter.account_token
+                    response.headers["X-Account-Token"] = replacement_token
                 return response
 
             _ensure_login_active(adapter)
@@ -155,13 +158,23 @@ async def qr_start():
                     is_current=lambda: _login_is_active(adapter)
                 )
 
-            url = await run_with_task_deadline(
-                start_qr_login, None, name="qr_login_start"
-            )
-            _ensure_login_active(adapter)
-            if url == "authorized":
-                await _finish_login_locked(adapter)
-                return jsonify({"status": "authorized"})
+            try:
+                url = await run_with_task_deadline(
+                    start_qr_login, None, name="qr_login_start"
+                )
+                _ensure_login_active(adapter)
+                if url == "authorized":
+                    await _finish_login_locked(adapter)
+                    return jsonify({"status": "authorized"})
+                if expected_account_id and adapter._qr_task:
+                    account.managed_tasks.create(
+                        account.watch_relink(adapter, user, adapter._qr_task),
+                        "watch_relink",
+                    )
+            except BaseException:
+                await account.restore_saved_login(adapter, user)
+                replacement_token = account.tg_adapter.account_token
+                raise
 
             return jsonify(
                 {
@@ -173,7 +186,7 @@ async def qr_start():
             )
     except AccountLoginConflict as error:
         return jsonify(error=str(error)), 409
-    except FloodWaitError as error:
+    except (FloodWaitError, FloodPremiumWaitError) as error:
         raise unavailable(error) from error
     except TelegramUnavailable, SecretStorageError, AccountChanged:
         raise
@@ -197,7 +210,16 @@ async def qr_status():
         return jsonify({"error": "Invalid login parameters"}), 400
     async with current_app.login_lock:
         adapter = _get_tg_adapter()
-        if not _matches_attempt(adapter, params.get("attempt_id")):
+        attempt_id = params.get("attempt_id")
+        failed = get_account().failed_relink
+        if (
+            failed
+            and attempt_id
+            and attempt_id.isascii()
+            and secrets.compare_digest(attempt_id, failed[0])
+        ):
+            return jsonify(status=failed[1])
+        if not _matches_attempt(adapter, attempt_id):
             return jsonify({"error": "Login attempt was superseded"}), 409
         status = adapter.get_qr_status()
         if status == "authorized" and request.method != "HEAD":
@@ -206,9 +228,9 @@ async def qr_status():
                     await _finish_login_locked(adapter)
             except AccountLoginConflict as error:
                 return jsonify(error=str(error)), 409
-            except FloodWaitError as error:
+            except (FloodWaitError, FloodPremiumWaitError) as error:
                 raise unavailable(error) from error
-            except TelegramUnavailable, SecretStorageError:
+            except TelegramUnavailable, SecretStorageError, AccountChanged:
                 raise
             except sqlite3.Error as error:
                 return _account_storage_unavailable(error)
@@ -278,7 +300,7 @@ async def login_2fa():
         return jsonify({"error": "Incorrect password"}), 400
     except AccountLoginConflict as error:
         return jsonify(error=str(error)), 409
-    except FloodWaitError as error:
+    except (FloodWaitError, FloodPremiumWaitError) as error:
         raise unavailable(error) from error
     except TelegramUnavailable, SecretStorageError:
         raise
@@ -325,19 +347,18 @@ def _login_is_active(adapter) -> bool:
 
 
 async def _finish_login_locked(adapter) -> None:
-    async def finish() -> None:
+    account = get_account()
+    with account.transition():
+        existing_user = await get_user_repo().get_user(account.account_id)
         try:
-            await _finalize_login_locked(adapter)
-            _ensure_login_active(adapter)
-            adapter._login_finalized = True
-        finally:
-            _ensure_login_active(adapter)
-
-    with get_account().transition():
-        await run_with_task_deadline(finish, None, name="login_finalization")
+            await _finalize_login_locked(adapter, existing_user)
+        except BaseException:
+            if existing_user and existing_user.session_string:
+                await account.restore_saved_login(adapter, existing_user)
+            raise
 
 
-async def _finalize_login_locked(adapter):
+async def _finalize_login_locked(adapter, existing_user):
     _ensure_login_active(adapter)
     session_string = adapter.get_session_string()
 
@@ -355,8 +376,18 @@ async def _finalize_login_locked(adapter):
 
     repo = get_user_repo()
     account = get_account()
-    existing_user = await repo.get_user(account.account_id)
-    _ensure_login_active(adapter)
+
+    async def activate():
+        if not _login_is_active(adapter):
+            raise AccountChanged()
+        await adapter.activate_login(session_string)
+        current_app.saved_account_labels[account.account_id] = username
+        current_app.combined_snapshots.clear()
+        if current_app.pending_account_id == account.account_id:
+            account.start_jobs()
+            current_app.pending_account_id = None
+        adapter._login_finalized = True
+        logger.info("auth_login_completed", premium=is_premium)
 
     if existing_user:
         if existing_user.session_string and adapter._expected_login_account_id != me.id:
@@ -372,6 +403,7 @@ async def _finalize_login_locked(adapter):
                 "is_premium": is_premium,
             },
             expected_session=existing_user.session_string,
+            on_commit=activate,
         )
         if not updated:
             raise RuntimeError("Account changed during login")
@@ -393,7 +425,8 @@ async def _finalize_login_locked(adapter):
                     session_string=session_string,
                     telegram_id=me.id,
                     is_premium=is_premium,
-                )
+                ),
+                on_commit=activate,
             )
         except sqlite3.IntegrityError as error:
             if error.sqlite_errorcode == sqlite3.SQLITE_CONSTRAINT_UNIQUE:
@@ -401,18 +434,3 @@ async def _finalize_login_locked(adapter):
                     "This account is already saved. Choose it from the account list."
                 ) from None
             raise
-    _ensure_login_active(adapter)
-    adapter._expected_login_account_id = me.id
-    current_app.saved_account_labels[account.account_id] = username
-    current_app.combined_snapshots.clear()
-    await adapter.activate_login(
-        session_string, is_current=lambda: _login_is_active(adapter)
-    )
-    _ensure_login_active(adapter)
-    logger.info("auth_login_completed", premium=is_premium)
-
-    if current_app.pending_account_id == account.account_id:
-        account.start_jobs()
-        current_app.pending_account_id = None
-    else:
-        account.schedule_startup_scan()

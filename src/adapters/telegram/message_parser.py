@@ -20,13 +20,15 @@ from telethon.tl.types import (
     MessageMediaPoll,
     MessageMediaWebPage,
     PeerChannel,
-    PeerChat,
     PeerUser,
     ReactionCustomEmoji,
     ReactionEmoji,
 )
 
-from src.adapters.telethon_mappers import get_message_action_text
+from src.adapters.telethon_mappers import get_message_action_text, local_reply_id
+from src.adapters.telegram.media import message_media_protected
+from src.adapters.telegram.recovering_client import resolve_chat_peer
+from src.adapters.telegram.sticker_video import MAX_SOURCE_BYTES
 from src.domain.errors import AccountChanged
 from src.domain.models import Message, Reaction
 from src.infrastructure.html import sanitize_html
@@ -139,21 +141,17 @@ class MessageParser:
         my_reaction_emojis: Set[str] = set()
         my_reaction_docs: Set[int] = set()
 
-        if self.self_id and recent_reactions:
+        if self.self_id:
             for rr in recent_reactions:
-                peer_id = None
-                if isinstance(rr.peer_id, PeerUser):
-                    peer_id = rr.peer_id.user_id
-                elif isinstance(rr.peer_id, PeerChannel):
-                    peer_id = rr.peer_id.channel_id
-                elif isinstance(rr.peer_id, PeerChat):
-                    peer_id = rr.peer_id.chat_id
-
-                if peer_id == self.self_id:
-                    if isinstance(rr.reaction, ReactionEmoji):
-                        my_reaction_emojis.add(rr.reaction.emoticon)
-                    elif isinstance(rr.reaction, ReactionCustomEmoji):
-                        my_reaction_docs.add(rr.reaction.document_id)
+                if (
+                    not isinstance(rr.peer_id, PeerUser)
+                    or rr.peer_id.user_id != self.self_id
+                ):
+                    continue
+                if isinstance(rr.reaction, ReactionEmoji):
+                    my_reaction_emojis.add(rr.reaction.emoticon)
+                elif isinstance(rr.reaction, ReactionCustomEmoji):
+                    my_reaction_docs.add(rr.reaction.document_id)
 
         for rc in reaction_counts:
             emoji_str = ""
@@ -224,10 +222,12 @@ class MessageParser:
         is_animation = False
         is_sticker = False
         sticker_emoji = None
-        has_sticker_pack = False
+        sticker_pack_key = None
 
         is_audio = False
         is_voice = False
+        voice_duration = 0
+        voice_waveform = ()
         audio_title = None
         audio_performer = None
 
@@ -237,6 +237,8 @@ class MessageParser:
         is_photo = isinstance(media, MessageMediaPhoto)
         media_width = media_height = None
         is_document = False
+        sticker_source_id = None
+        is_round_video = False
         file_name = None
         file_size = None
         webpage_url = None
@@ -288,6 +290,7 @@ class MessageParser:
                 for attr in getattr(document, "attributes", []):
                     if isinstance(attr, DocumentAttributeVideo):
                         is_video = True
+                        is_round_video = bool(attr.round_message)
                         media_width, media_height = media_dimensions(attr)
                     elif isinstance(attr, DocumentAttributeAnimated):
                         is_animation = True
@@ -296,13 +299,21 @@ class MessageParser:
                     elif isinstance(attr, DocumentAttributeSticker):
                         is_sticker = True
                         sticker_emoji = attr.alt
-                        has_sticker_pack = isinstance(
-                            getattr(attr, "stickerset", None),
-                            (types.InputStickerSetID, types.InputStickerSetShortName),
-                        )
+                        if isinstance(attr.stickerset, types.InputStickerSetID):
+                            sticker_pack_key = str(attr.stickerset.id)
+                        elif isinstance(
+                            attr.stickerset, types.InputStickerSetShortName
+                        ):
+                            sticker_pack_key = attr.stickerset.short_name.lower()
                     elif isinstance(attr, DocumentAttributeAudio):
                         is_audio = True
                         is_voice = getattr(attr, "voice", False)
+                        if is_voice:
+                            voice_duration = max(0, attr.duration)
+                            if attr.waveform:
+                                voice_waveform = tuple(
+                                    utils.decode_waveform(attr.waveform[:64])
+                                )
                         audio_title = getattr(attr, "title", None)
                         audio_performer = getattr(attr, "performer", None)
                     elif isinstance(attr, DocumentAttributeFilename):
@@ -313,6 +324,15 @@ class MessageParser:
                 )
                 is_animation = is_animation and is_video
                 is_document = not (is_video or is_gif or is_sticker or is_audio)
+                if (
+                    (is_video or (is_document and mime_type.startswith("video/")))
+                    and not is_sticker
+                    and file_size is not None
+                    and 0 < file_size <= MAX_SOURCE_BYTES
+                    and not message_media_protected(msg)
+                    and (document_id := getattr(document, "id", None))
+                ):
+                    sticker_source_id = str(document_id)
 
         forwarded_from = None
         forward = getattr(msg, "fwd_from", None)
@@ -345,7 +365,9 @@ class MessageParser:
 
             async def resolve_sender() -> Any:
                 check()
-                return await self.client.get_entity(sender_id)
+                peer = await resolve_chat_peer(self.client, sender_id)
+                check()
+                return await self.client.get_entity(peer)
 
             try:
                 resolved_sender = await run_with_task_deadline(
@@ -379,24 +401,14 @@ class MessageParser:
         sender_color = self._get_sender_color(sender, sender_id)
         sender_initials = self._get_sender_initials(sender_name)
 
-        reply_to_msg_id = None
+        reply_to_msg_id = local_reply_id(msg)
         reply_to_text = None
         reply_to_sender = None
-        reply_header = getattr(msg, "reply_to", None)
-
-        if reply_header:
-            reply_to_msg_id = getattr(reply_header, "reply_to_msg_id", None)
-            if reply_to_msg_id and reply_to_msg_id in replies_map:
-                r_msg = replies_map[reply_to_msg_id]
-                # Replies are plain text previews, not escaped markup.
-                r_text = getattr(r_msg, "message", "") or ""
-                if not r_text:
-                    r_text = "📷 Media"
-                reply_to_text = r_text
-                r_sender = getattr(r_msg, "sender", None)
-                reply_to_sender = (
-                    utils.get_display_name(r_sender) if r_sender else "User"
-                )
+        if reply_to_msg_id and reply_to_msg_id in replies_map:
+            r_msg = replies_map[reply_to_msg_id]
+            reply_to_text = getattr(r_msg, "message", "") or "📷 Media"
+            r_sender = getattr(r_msg, "sender", None)
+            reply_to_sender = utils.get_display_name(r_sender) if r_sender else "User"
 
         reactions = self._extract_reactions(getattr(msg, "reactions", None))
         grouped_id = getattr(msg, "grouped_id", None)
@@ -426,7 +438,8 @@ class MessageParser:
             media_height=media_height,
             is_sticker=is_sticker,
             sticker_emoji=sticker_emoji,
-            has_sticker_pack=has_sticker_pack,
+            has_sticker_pack=bool(sticker_pack_key),
+            sticker_pack_key=sticker_pack_key,
             is_document=is_document,
             file_name=file_name,
             file_size=file_size,
@@ -436,6 +449,8 @@ class MessageParser:
             forwarded_from=forwarded_from,
             is_audio=is_audio,
             is_voice=is_voice,
+            voice_duration=voice_duration,
+            voice_waveform=voice_waveform,
             audio_title=audio_title,
             audio_performer=audio_performer,
             is_poll=is_poll,
@@ -446,4 +461,6 @@ class MessageParser:
             grouped_id=grouped_id,
             raw_text=raw_text,
             can_comment=bool(getattr(getattr(msg, "replies", None), "comments", False)),
+            sticker_source_id=sticker_source_id,
+            is_round_video=is_round_video,
         )

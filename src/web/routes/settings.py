@@ -2,10 +2,12 @@ import hmac
 import re
 from contextlib import nullcontext
 
-from quart import Blueprint, current_app, jsonify, render_template, request
+from quart import Blueprint, jsonify, render_template
 
+from src.ai.decisions import AD_PROBABILITY_THRESHOLD
 from src.config import get_settings
 from src.container import (
+    current_app,
     _get_tg_adapter,
     account_check,
     get_account,
@@ -15,12 +17,15 @@ from src.container import (
 )
 from src.domain.errors import AccountChanged, InheritedRuleError, TelegramUnavailable
 from src.rules.models import RuleType
+from src.rules.sqlite_repo import AD_CHECK_RETENTION_DAYS
 from src.rules.sync import RulesImportError, import_rules_from_remote
 from src.infrastructure.logging import get_logger
 from src.requests import (
+    request,
     BadRequest,
     optional_int,
     optional_empty_json_body,
+    parse_ai_config,
     parse_apply_all_topics,
     parse_autoreact_config,
     parse_debug_process,
@@ -28,8 +33,10 @@ from src.requests import (
     parse_toggle_rule,
     query_values,
     require_account_token,
+    require_body,
     require_int,
 )
+from src.web.events import ad_check_payload
 
 settings_bp = Blueprint("settings", __name__)
 logger = get_logger(__name__)
@@ -59,6 +66,8 @@ async def settings_view():
         rules_import_configured=bool(config.RULES_SYNC_URL),
         gemini_api_key_configured=bool(config.GEMINI_API_KEY),
         gemini_model=config.GEMINI_MODEL,
+        decisions_threshold=AD_PROBABILITY_THRESHOLD,
+        ad_check_retention_days=AD_CHECK_RETENTION_DAYS,
     )
     check()
     return result
@@ -107,15 +116,20 @@ async def reset_account():
                 or await repo.get_user(account.account_id) is not None
             ):
                 raise AccountChanged()
-            with account.transition():
-                if not cancel_pending:
-                    await repo.delete_user(account.account_id)
+
+            async def remove_account():
                 current_app.saved_account_labels.pop(account.account_id, None)
                 current_app.accounts.pop(account.account_id)
                 current_app.combined_snapshots.clear()
                 if current_app.pending_account_id == account.account_id:
                     current_app.pending_account_id = None
                 await account.close()
+
+            with account.transition():
+                if cancel_pending:
+                    await remove_account()
+                else:
+                    await repo.delete_user(account.account_id, on_commit=remove_account)
     except AccountChanged:
         raise
     except Exception as error:
@@ -152,8 +166,21 @@ async def rule_names(chat_id: int, topic_id: int | None, enabled: bool):
 )
 @settings_bp.post("/api/rules/autoreact/config", defaults={"kind": RuleType.AUTOREACT})
 async def set_rule(kind: RuleType):
-    parse = parse_autoreact_config if kind == RuleType.AUTOREACT else parse_toggle_rule
-    body = parse(await request.get_json())
+    data = require_body(await request.get_json()).copy()
+    if kind == RuleType.AUTOREACT:
+        body = parse_autoreact_config(data)
+    elif kind == RuleType.AI_AUTOREAD and "config" in data:
+        config = parse_ai_config(data.pop("config"))
+        body = parse_toggle_rule(data)
+        if (
+            body["enabled"]
+            and config.get("provider") == "decisions"
+            and not get_rule_service().openai_api_key
+        ):
+            raise BadRequest("OpenAI Decisions requires OPENAI_API_KEY on the server.")
+        body["config"] = config
+    else:
+        body = parse_toggle_rule(data)
     chat_name, topic_name = await rule_names(
         body["chat_id"], body["topic_id"], body["enabled"]
     )
@@ -184,7 +211,8 @@ async def api_get_autoreact():
     chat_id = require_int(params, "chat_id")
     topic_id = optional_int(params, "topic_id")
     check = account_check()
-    rule = await get_rule_service().get_rule(chat_id, topic_id, RuleType.AUTOREACT)
+    rules = await get_rule_service().rule_repo.get_effective_rules(chat_id, topic_id)
+    rule = rules.get(RuleType.AUTOREACT)
     check()
     return jsonify(
         enabled=bool(rule),
@@ -200,6 +228,27 @@ async def api_debug_process():
 
     result = await rule_service.simulate_process_message(**body)
     return jsonify(result), 400 if "error" in result else 200
+
+
+@settings_bp.post("/api/debug/decisions")
+async def api_debug_decisions():
+    check = account_check()
+    values = require_body(await request.get_json()).copy()
+    revision = None
+    if "revision" in values:
+        revision = values.pop("revision")
+        if not isinstance(revision, str) or not re.fullmatch("[0-9a-f]{64}", revision):
+            raise BadRequest("Invalid post revision.")
+    body = parse_debug_process(values)
+    user = await get_user_repo().get_user(get_account().account_id)
+    check()
+    if not user or not user.debug_mode:
+        return jsonify(error="Enable Debug mode to check a post with Decisions."), 403
+    event, result = await get_rule_service().check_message_with_decisions(
+        **body, revision=revision
+    )
+    check()
+    return jsonify(ad_check_payload(event, result))
 
 
 @settings_bp.route("/api/rules/<int:rule_id>", methods=["DELETE"])
@@ -263,6 +312,7 @@ async def api_export_rules():
         "autoread_bots": user.autoread_bots,
         "autoread_regex": user.autoread_regex,
         "debug_mode": user.debug_mode,
+        "auto_install_video_packs": user.auto_install_video_packs,
         "ai_prompt": user.ai_prompt,
     }
 

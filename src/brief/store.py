@@ -6,6 +6,7 @@ from math import ceil
 import re
 from time import time
 
+from src.brief.deletions import deletion_key, deletion_record, fingerprint
 from src.brief.extraction import Fact
 from src.brief.profile import PROFILE_FIELDS, matches_profile_value
 from src.brief.relevance import CHANGE_CUES, STOP_WORDS, relevant_facts
@@ -13,6 +14,7 @@ from src.infrastructure.db import BaseSqliteRepository
 
 Scope = tuple[int, int]
 ARCHIVE_PAGE_SIZE = 24
+PRIOR_TEXT_LIMIT = 200
 EMPTY_SCAN = dict(
     cursor=0,
     through_id=None,
@@ -52,8 +54,9 @@ def _tokens(text: str) -> set[str]:
 
 
 class BriefStore(BaseSqliteRepository):
-    def __init__(self, db_path: str = "data.db") -> None:
+    def __init__(self, db_path: str, *, api_hash: str) -> None:
         super().__init__(db_path)
+        self._deletion_key = deletion_key(api_hash)
         self.deletion_revision = 0
         self.scan_issue_revision = 0
 
@@ -142,10 +145,7 @@ class BriefStore(BaseSqliteRepository):
         *,
         on_commit: Callable[[], None] | None = None,
     ) -> None:
-        committed = False
-
         def write():
-            nonlocal committed
             with self._connect() as db:
                 db.execute(
                     """INSERT INTO brief_scans(account_id, peer_id, failure, retry_at) VALUES (?, ?, ?, ?)
@@ -160,26 +160,36 @@ class BriefStore(BaseSqliteRepository):
                         ceil(time() + retry_after) if retry_after else None,
                     ),
                 )
-            committed = True
+            return True
 
-        try:
-            await self._execute(write)
-        finally:
-            if committed:
-                self.scan_issue_revision += 1
-                if on_commit is not None:
-                    on_commit()
+        async def publish():
+            self.scan_issue_revision += 1
+            if on_commit is not None:
+                on_commit()
 
-    @staticmethod
+        await self._write(write, publish)
+
     def _insert_fact(
-        db, scope: Scope, fact: Fact, replacements: set[int]
+        self, db, scope: Scope, fact: Fact, replacements: set[int]
     ) -> tuple[int | None, set[int]]:
+        deleted = db.execute(
+            """SELECT id FROM brief_deletions WHERE scope=? AND fingerprint=?
+               ORDER BY id DESC LIMIT 1""",
+            (
+                fingerprint(self._deletion_key, scope),
+                fingerprint(
+                    self._deletion_key, scope, fact.subject, fact.slot, fact.value_key
+                ),
+            ),
+        ).fetchone()
+        if deleted:
+            return (deleted["id"] if replacements else None), replacements
         existing = db.execute(
-            """SELECT id, text, source_last, profile_value, correction FROM brief_facts
+            """SELECT id, source_last, profile_value, correction FROM brief_facts
                WHERE account_id=? AND peer_id=? AND subject=? AND slot=?
                  AND (value_key=? OR text=?)
-                 AND (text IS NULL OR (superseded_by IS NULL AND kind=? AND owner IS ? AND expires_on IS ?))
-               ORDER BY text IS NOT NULL, source_last DESC, id DESC LIMIT 1""",
+                 AND superseded_by IS NULL AND kind=? AND owner IS ? AND expires_on IS ?
+               ORDER BY source_last DESC, id DESC LIMIT 1""",
             (
                 *scope,
                 fact.subject,
@@ -192,10 +202,6 @@ class BriefStore(BaseSqliteRepository):
             ),
         ).fetchone()
         if existing:
-            if existing["text"] is None:
-                if replacements:
-                    return existing["id"], replacements
-                return None, set()
             newer_profile_evidence = (
                 fact.profile_value is not None
                 and existing["correction"] is None
@@ -242,6 +248,29 @@ class BriefStore(BaseSqliteRepository):
         )
         return fact_id, replacements
 
+    @staticmethod
+    def _check_prior_facts(db, scope: Scope, prior: list[dict]) -> None:
+        if not prior:
+            return
+        expected = {fact["id"]: fact["text"] for fact in prior}
+        placeholders = ",".join("?" for _ in expected)
+        rows = db.execute(
+            f"""SELECT id, COALESCE(correction, text) AS text FROM brief_facts
+                WHERE account_id=? AND peer_id=? AND text IS NOT NULL
+                  AND superseded_by IS NULL AND id IN ({placeholders})""",
+            (*scope, *expected),
+        )
+        if {row["id"]: row["text"][:PRIOR_TEXT_LIMIT] for row in rows} != expected:
+            raise ScanOutdated()
+
+    async def check_prior_facts(self, scope: Scope, prior: list[dict]) -> None:
+        def read():
+            with self._connect() as db:
+                self._check_prior_facts(db, scope, prior)
+
+        if prior:
+            await self._execute(read)
+
     async def commit_chunk(
         self,
         scope: Scope,
@@ -251,6 +280,7 @@ class BriefStore(BaseSqliteRepository):
         end: int,
         count: int,
         facts: list[Fact],
+        prior: list[dict],
     ) -> None:
         def write():
             with self._connect() as db:
@@ -258,6 +288,7 @@ class BriefStore(BaseSqliteRepository):
                 status = self._scan(db, scope)
                 if status["cursor"] != cursor or status["through_id"] != through:
                     raise ScanOutdated()
+                self._check_prior_facts(db, scope, prior)
                 local = {}
                 for fact in facts:
                     replacements = set(fact.replaces)
@@ -334,7 +365,7 @@ class BriefStore(BaseSqliteRepository):
                     scope,
                 )
                 return [
-                    dict(row, text=row["text"][:200])
+                    dict(row, text=row["text"][:PRIOR_TEXT_LIMIT])
                     for *_, row in nlargest(60, matches(rows))
                 ]
 
@@ -505,15 +536,19 @@ class BriefStore(BaseSqliteRepository):
         def write():
             with self._connect() as db:
                 if action == "remove":
-                    updated = db.execute(
-                        """UPDATE brief_facts SET text=NULL, correction=NULL, pinned=0, profile_value=NULL
-                           WHERE account_id=? AND peer_id=? AND id=? AND text IS NOT NULL""",
+                    db.execute("PRAGMA secure_delete=ON")
+                    removed = db.execute(
+                        """DELETE FROM brief_facts WHERE account_id=? AND peer_id=? AND id=?
+                           RETURNING subject, slot, value_key""",
                         (*scope, fact_id),
-                    ).rowcount
-                    if updated:
-                        db.execute(
-                            "DELETE FROM brief_evidence WHERE fact_id=?", (fact_id,)
-                        )
+                    ).fetchone()
+                    if not removed:
+                        return False
+                    db.execute(
+                        "INSERT INTO brief_deletions VALUES (?, ?, ?)",
+                        deletion_record(self._deletion_key, scope, fact_id, *removed),
+                    )
+                    return True
                 elif action == "pin":
                     updated = db.execute(
                         """UPDATE brief_facts SET pinned=?
@@ -538,6 +573,11 @@ class BriefStore(BaseSqliteRepository):
     async def clear(self, scope: Scope, *, on_delete: Callable[[], None]) -> None:
         def write():
             with self._connect() as db:
+                db.execute("PRAGMA secure_delete=ON")
+                db.execute(
+                    "DELETE FROM brief_deletions WHERE scope=?",
+                    (fingerprint(self._deletion_key, scope),),
+                )
                 db.execute(
                     "DELETE FROM brief_facts WHERE account_id=? AND peer_id=?", scope
                 )
@@ -560,16 +600,8 @@ class BriefStore(BaseSqliteRepository):
     async def _delete(
         self, write: Callable[[], bool], on_delete: Callable[[], None]
     ) -> bool:
-        committed = False
+        async def publish():
+            self.deletion_revision += 1
+            on_delete()
 
-        def delete():
-            nonlocal committed
-            committed = write()
-            return committed
-
-        try:
-            return await self._execute(delete)
-        finally:
-            if committed:
-                self.deletion_revision += 1
-                on_delete()
+        return await self._write(write, publish)

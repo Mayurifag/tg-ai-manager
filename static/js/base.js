@@ -274,22 +274,29 @@ document.addEventListener("keydown", (e) => {
 });
 
 document.addEventListener("keydown", (event) => {
-  if (event.key !== "Tab") return;
-  const dialog = document.querySelector("dialog[open]");
+  if (event.key !== "Tab" || event.defaultPrevented) return;
+  const dialog = document.activeElement?.closest("dialog:modal");
   if (!dialog) return;
-  const controls = Array.from(
-    dialog.querySelectorAll(
-      'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+  const controls = [
+    ...dialog.querySelectorAll(
+      "a[href], button, input, select, textarea, summary, [tabindex]",
     ),
-  ).filter((control) => control.getClientRects().length);
-  if (!controls.length) return;
-  const target = event.shiftKey ? controls.at(-1) : controls[0];
+  ].filter(
+    (control) =>
+      control.tabIndex >= 0 &&
+      !control.matches(":disabled") &&
+      control.getClientRects().length &&
+      getComputedStyle(control).visibility !== "hidden",
+  );
+  const index = controls.indexOf(document.activeElement);
   if (
-    (event.shiftKey && document.activeElement === controls[0]) ||
-    (!event.shiftKey && document.activeElement === controls.at(-1))
+    !controls.length ||
+    (event.shiftKey
+      ? index === 0 || document.activeElement.matches('[tabindex="-1"]')
+      : index === controls.length - 1)
   ) {
     event.preventDefault();
-    target.focus();
+    (controls.at(event.shiftKey ? -1 : 0) || dialog).focus();
   }
 });
 
@@ -348,10 +355,12 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 
   const feedContainer = document.getElementById("event-feed-list");
+  const liveStatus = document.getElementById("live-connection-status");
   const EVENT_RECONNECT_DELAY = 5_000;
   let eventSource;
   let reconnectTimer;
   let reconnectDelay = EVENT_RECONNECT_DELAY;
+  let pageActive = true;
 
   function closeEventStream() {
     if (!eventSource) return;
@@ -365,6 +374,13 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   function connectEvents(resyncOnOpen = false) {
+    if (!pageActive || eventSource || !window.TG_CONFIG.account) return;
+    clearTimeout(reconnectTimer);
+    if (!navigator.onLine) {
+      liveStatus.textContent =
+        "You appear to be offline. Live updates will resume when you reconnect.";
+      return;
+    }
     const params = new URLSearchParams({ account: window.TG_CONFIG.account });
     if (window.TG_CHAT) {
       params.set("chat_id", window.TG_CHAT.chatId);
@@ -375,24 +391,39 @@ document.addEventListener("DOMContentLoaded", () => {
     const snapshot =
       window.TG_CHAT?.snapshot ??
       document.getElementById("chat-list-end")?.dataset.snapshot;
-    if (!resyncOnOpen && snapshot) params.set("snapshot", snapshot);
+    if (snapshot && (window.TG_CHAT || !resyncOnOpen))
+      params.set("snapshot", snapshot);
     const source = (eventSource = new EventSource(
       window.TG.accountPath(`/api/events/stream?${params}`),
     ));
     function reconnect() {
       if (eventSource !== source) return;
       closeEventStream();
+      if (!navigator.onLine) {
+        connectEvents(true);
+        return;
+      }
+      liveStatus.textContent = "Live updates paused. Reconnecting…";
       reconnectTimer = setTimeout(() => connectEvents(true), reconnectDelay);
       reconnectDelay = Math.min(reconnectDelay * 2, 60_000);
     }
     source.onerror = reconnect;
     source.onopen = () => {
       if (eventSource !== source) return;
+      if (document.getElementById("account-reconnecting")) {
+        source.close();
+        location.reload();
+        return;
+      }
+      liveStatus.textContent = "";
       reconnectDelay = EVENT_RECONNECT_DELAY;
       document.dispatchEvent(
         new CustomEvent("tg:event", {
           detail: {
-            type: resyncOnOpen ? "resync_required" : "event_stream_connected",
+            type:
+              resyncOnOpen && !window.TG_CHAT
+                ? "resync_required"
+                : "event_stream_connected",
           },
         }),
       );
@@ -430,6 +461,7 @@ document.addEventListener("DOMContentLoaded", () => {
           "chat_list_changed",
           "resync_required",
           "transcript_snapshot",
+          "ad_check",
           "brief_cooldown",
           "brief_deletion",
           "brief_scan_changed",
@@ -477,13 +509,20 @@ document.addEventListener("DOMContentLoaded", () => {
       }
     };
   }
-  if (window.TG_CONFIG.account) connectEvents();
+  connectEvents();
+  window.addEventListener("offline", () => {
+    closeEventStream();
+    connectEvents(true);
+  });
+  window.addEventListener("online", () => connectEvents(true));
   window.addEventListener("pagehide", () => {
+    pageActive = false;
     clearTimeout(reconnectTimer);
     closeEventStream();
   });
   window.addEventListener("pageshow", (event) => {
-    if (event.persisted && window.TG_CONFIG.account) connectEvents(true);
+    pageActive = true;
+    if (event.persisted) connectEvents(true);
   });
 
   document.addEventListener("click", (event) => {

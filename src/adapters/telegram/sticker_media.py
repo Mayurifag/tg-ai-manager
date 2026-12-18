@@ -11,6 +11,7 @@ from src.adapters.telegram.sticker_catalog import sticker_thumbnail
 from src.adapters.telegram.sticker_rpc import (
     FILE_REFERENCE_ERRORS,
     StickerError,
+    StickerReadUnavailable,
     rpc_error,
 )
 from src.domain.models import MediaContent
@@ -40,11 +41,12 @@ def display_webp(data):
                 image.format == "WEBP"
                 and edge <= DISPLAY_EDGE
                 and len(data) <= 32 * 1024
-                and not image.is_animated
+                and not getattr(image, "is_animated", False)
             ):
                 image.load()
             else:
-                with image.convert("RGBA") as artwork, BytesIO() as output:
+                artwork = image if image.mode == "RGBA" else image.convert("RGBA")
+                with BytesIO() as output:
                     artwork.thumbnail(
                         (DISPLAY_EDGE, DISPLAY_EDGE), Image.Resampling.LANCZOS
                     )
@@ -87,15 +89,22 @@ class StickerMedia:
             except FILE_REFERENCE_ERRORS:
                 raise
             except (errors.FloodWaitError, errors.FloodPremiumWaitError) as error:
-                raise StickerError(
-                    f"Telegram requires a wait of {error.seconds}s before downloading this sticker."
+                raise StickerReadUnavailable(
+                    f"Telegram requires a wait of {error.seconds}s before downloading this sticker.",
+                    max(1, error.seconds),
+                ) from error
+            except (errors.ServerError, errors.TimedOutError) as error:
+                raise StickerReadUnavailable(
+                    "Could not download this sticker."
                 ) from error
             except errors.LocationInvalidError:
                 # The thumbnail and original use different file locations.
                 return None
             except errors.RPCError as error:
                 raise rpc_error(error) from error
-            if not data or (expected_size and len(data) != expected_size):
+            if data is not None and expected_size and len(data) != expected_size:
+                raise StickerReadUnavailable("Sticker download ended early.")
+            if not data:
                 return None
             mime = doc.mime_type
             if mode == "thumb":
@@ -131,7 +140,7 @@ class StickerMedia:
 
     async def display(self, source, doc):
         key = display_key(doc.id)
-        if cached := self.media._get(key):
+        if cached := await self.media._get(key):
             return cached
         thumb = sticker_thumbnail(doc)
         modes = ("thumb",)
@@ -159,7 +168,7 @@ class StickerMedia:
                 return None
             cover_id = self.catalog.cached_cover_id(source)
             if cover_id is not None and (
-                cached := self.media._get(display_key(cover_id))
+                cached := await self.media._get(display_key(cover_id))
             ):
                 return cached
         collection = await self.catalog.for_artwork(source)
@@ -184,9 +193,13 @@ class StickerMedia:
             async with self.grid_downloads:
                 try:
                     image = await self.artwork(source, doc_id, "display")
-                except StickerError, MediaBusy, MediaTooLarge, OSError:
+                except StickerReadUnavailable as error:
+                    return source, doc_id, None, error.retry_after or 0
+                except MediaBusy, OSError:
+                    return source, doc_id, None, 0
+                except StickerError, MediaTooLarge:
                     image = None
-                return source, doc_id, image
+                return source, doc_id, image, None
 
         remaining = iter(entries)
         pending, done = set(), set()

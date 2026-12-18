@@ -15,14 +15,17 @@
     <main class="login-shell">
     <section class="login-card" aria-labelledby="login-heading">
         <header class="login-header">
-            <p class="login-product">Telegram Manager</p>
+            <p class="login-product">Telegram Manager{% if config.MANUAL_ONLY %} · Local · Manual only{% endif %}</p>
             <h1 id="login-heading">{{ 'Reconnect your account' if current_user and current_user.session_string else 'Connect a Telegram account' }}</h1>
             <p>Use Telegram’s device-linking flow. Your password and login code stay between this manager and Telegram.</p>
             {% if account_options | length > 1 %}<a class="login-back" href="/accounts/all">Back to all accounts</a>{% endif %}
         </header>
         <div class="error" id="error-msg" role="alert"></div>
 
-        <div id="qr-step" class="step active">
+        {% if current_user and current_user.session_string %}
+        <button id="start-relink" class="login-primary" type="button">Link this account again</button>
+        {% endif %}
+        <div id="qr-step" class="step{% if not (current_user and current_user.session_string) %} active{% endif %}">
             <div class="login-instructions">
                 <h2>Scan from Telegram</h2>
                 <ol>

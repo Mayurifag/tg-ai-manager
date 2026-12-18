@@ -1,5 +1,5 @@
 import asyncio
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Coroutine, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any, TypeVar
@@ -148,7 +148,7 @@ async def gather_owned(
     raise_if_task_stopped()
     owner = asyncio.current_task()
 
-    async def run(operation: Callable[[], Awaitable[T]]) -> T:
+    async def run[R](operation: Callable[[], Awaitable[R]]) -> R:
         with task_deadline(float("inf"), cancel_with=owner):
             raise_if_task_stopped()
             result = await operation()
@@ -179,11 +179,11 @@ class BackgroundTasks:
         self._tasks: set[asyncio.Task[Any]] = set()
         self._closed = False
 
-    def create(self, awaitable: Awaitable[Any], name: str) -> asyncio.Task[Any]:
+    def create(
+        self, awaitable: Coroutine[Any, Any, Any], name: str
+    ) -> asyncio.Task[Any]:
         if self._closed:
-            # Callers construct coroutines before handing them to the manager.
-            if asyncio.iscoroutine(awaitable):
-                awaitable.close()
+            awaitable.close()
             raise RuntimeError("Background task manager is closed")
         task = asyncio.create_task(awaitable, name=name)
         self._tasks.add(task)

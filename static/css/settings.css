@@ -247,6 +247,8 @@
 
 /* --- Rules List Styles --- */
 .rule-group-card {
+  container-type: inline-size;
+  overflow-wrap: anywhere;
   background: #252527;
   border: 1px solid #333;
   border-radius: 6px;
@@ -452,4 +454,20 @@
 .rule-delete-btn[aria-disabled="true"] {
   opacity: 0.5;
   cursor: not-allowed;
+}
+
+@container (max-width: 430px) {
+  .rule-item {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .rule-detail {
+    grid-column: 1 / -1;
+    grid-row: 2;
+  }
+
+  .ar-display {
+    flex-wrap: wrap;
+  }
 }

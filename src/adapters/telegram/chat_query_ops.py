@@ -5,6 +5,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from telethon import errors, types, utils
+from telethon.tl import patched
 from telethon.tl.functions.messages import GetPeerDialogsRequest
 from telethon.tl.types import InputDialogPeer
 
@@ -12,9 +13,11 @@ from src.adapters.telegram.brief_history import is_human_private
 from src.adapters.telethon_mappers import (
     format_message_preview,
     get_message_action_text,
+    local_reply_id,
     map_telethon_dialog_to_chat_type,
 )
 from src.adapters.telegram.query_errors import unavailable
+from src.adapters.telegram.recovering_client import resolve_chat_peer
 from src.domain.errors import AccountChanged
 from src.domain.models import Chat, ChatType, Message, MessageContext
 from src.infrastructure.logging import get_logger
@@ -155,7 +158,7 @@ class ChatQueryOps:
     @staticmethod
     def _dialog_unread_message(dialog: Any) -> Optional[Message]:
         msg = dialog.message
-        if not isinstance(msg, (types.Message, types.MessageService)) or (
+        if not isinstance(msg, (patched.Message, patched.MessageService)) or (
             msg.date is None or getattr(msg, "chat_id", None) != dialog.id
         ):
             return None
@@ -213,10 +216,7 @@ class ChatQueryOps:
             if backoff and backoff[0] > time.monotonic():
                 continue
             try:
-                peer = await self.client.get_input_entity(chat_id)
-                check()
-                if not peer:
-                    raise LookupError("Telegram did not return the chat")
+                peer = await resolve_chat_peer(self.client, chat_id)
                 check()
                 peers.append((chat_id, InputDialogPeer(peer=peer)))
             except (LookupError, ValueError, errors.ChannelPrivateError) as error:
@@ -304,7 +304,7 @@ class ChatQueryOps:
         avatar_generation = self._media.avatar_generation()
         check()
         try:
-            input_peer = await self.client.get_input_entity(chat_id)
+            input_peer = await resolve_chat_peer(self.client, chat_id)
             check()
             res = await self.client(
                 GetPeerDialogsRequest(peers=[InputDialogPeer(peer=input_peer)])
@@ -414,35 +414,30 @@ class ChatQueryOps:
             check()
             avatar_generation = self._media.avatar_generation()
             check()
-            entity = await self.client.get_input_entity(chat_id)
-            check()
-            # An unresolved peer must not become an unscoped Telegram lookup.
-            if not entity:
-                raise LookupError("Telegram did not return the chat")
+            entity = await resolve_chat_peer(self.client, chat_id)
             check()
             messages = await self.client.get_messages(
                 entity, limit=limit, reply_to=topic_id, offset_id=offset_id, ids=ids
             )
             check()
-            reply_ids = []
+            reply_ids = set()
             for msg in messages:
                 check()
                 if not msg:
                     continue
                 self._parser._cache_message_chat(msg.id, chat_id)
                 check()
-                reply_header = getattr(msg, "reply_to", None)
-                if reply_header:
-                    rid = getattr(reply_header, "reply_to_msg_id", None)
-                    if rid:
-                        reply_ids.append(rid)
+                if rid := local_reply_id(msg):
+                    reply_ids.add(rid)
 
             replies_map = {msg.id: msg for msg in messages if msg}
-            reply_ids = [rid for rid in set(reply_ids) if rid not in replies_map]
+            reply_ids.difference_update(replies_map)
             if reply_ids:
                 try:
                     check()
-                    replied_msgs = await self.client.get_messages(entity, ids=reply_ids)
+                    replied_msgs = await self.client.get_messages(
+                        entity, ids=list(reply_ids)
+                    )
                     check()
                     for r in replied_msgs:
                         check()
@@ -515,7 +510,9 @@ class ChatQueryOps:
         try:
             avatar_generation = self._media.avatar_generation()
             check()
-            entity = await self.client.get_entity(chat_id)
+            peer = await resolve_chat_peer(self.client, chat_id)
+            check()
+            entity = await self.client.get_entity(peer)
             check()
             # A falsey entity permits an unscoped message-ID lookup in Telethon.
             if not entity:
@@ -570,11 +567,7 @@ class ChatQueryOps:
         try:
             avatar_generation = self._media.avatar_generation()
             check()
-            entity = await self.client.get_entity(chat_id)
-            check()
-            # Telethon treats a falsey entity as a global message search.
-            if not entity:
-                raise LookupError("Telegram did not return the chat")
+            entity = await resolve_chat_peer(self.client, chat_id)
             check()
             messages = await self.client.get_messages(entity, limit=limit)
             check()

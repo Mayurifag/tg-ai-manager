@@ -1,14 +1,17 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import partial
 
-from telethon import functions as api, types as tl, utils
+from telethon import functions as api, types as tl
 
 from src.adapters.telegram.sticker_catalog import (
     FORMATS,
-    Collection,
+    StickerPack,
     belongs,
+    matches_pack,
     pack_ref,
     require_owned,
     sticker_attr,
+    sticker_ref,
 )
 from src.adapters.telegram.sticker_rpc import (
     FILE_REFERENCE_ERRORS,
@@ -16,6 +19,7 @@ from src.adapters.telegram.sticker_rpc import (
     Uncertain,
     rpc_error,
 )
+from src.adapters.telegram.sticker_video import clip_from_message, load_video_document
 
 
 @dataclass(frozen=True)
@@ -39,9 +43,9 @@ class StickerCopy:
         for source, _ in entries:
             if source not in sources:
                 sources[source] = await self.catalog.load(source)
-        target = await self.catalog.load(destination) if destination else None
-        if target:
-            require_owned(target)
+        target = (
+            require_owned(await self.catalog.load(destination)) if destination else None
+        )
         hashes, failed = {}, []
         copied, duplicates = 0, 0
         for i, (source, doc_id) in enumerate(entries):
@@ -73,9 +77,7 @@ class StickerCopy:
                             continue
                         if await self.media.digest(
                             source, doc, hashes, data=data
-                        ) == await self.media.digest(
-                            str(target.pack.id), candidate, hashes
-                        ):
+                        ) == await self.media.digest(destination, candidate, hashes):
                             match = candidate
                             break
                 if match:
@@ -89,7 +91,7 @@ class StickerCopy:
                     or attr.alt
                     or "🙂"
                 )
-                item = tl.InputStickerSetItem(utils.get_input_document(uploaded), emoji)
+                item = tl.InputStickerSetItem(sticker_ref(uploaded), emoji)
                 before = set(target.docs) if target else set()
                 target = await self._write_destination(
                     op, item, target, before, title=title, slug=slug
@@ -97,28 +99,9 @@ class StickerCopy:
                 destination = str(target.pack.id)
                 self.catalog.remember(destination, target)
                 op.result.update(destination=destination, slug=target.pack.short_name)
-                new_docs = [
-                    d
-                    for d in target.docs.values()
-                    if d.id not in before and d.id != doc_id and belongs(d, target.pack)
-                ]
-                match = next((d for d in new_docs if d.id == uploaded.id), None)
-                if not match:
-                    for candidate in new_docs:
-                        if candidate.size != doc.size:
-                            continue
-                        try:
-                            if await self.media.digest(
-                                source, doc, hashes, data=data
-                            ) == await self.media.digest(
-                                destination, candidate, hashes
-                            ):
-                                match = candidate
-                                break
-                        except StickerError:
-                            # This write already ran. A failed verification must
-                            # not make it eligible for a retry.
-                            continue
+                match = await self._added_document(
+                    target, before | {doc_id}, uploaded.id, doc.mime_type, data
+                )
                 if not match:
                     raise Uncertain(
                         "Telegram returned a pack, but the independent copy could not be verified. The original was not uninstalled."
@@ -175,7 +158,7 @@ class StickerCopy:
         replacement = Replacement(destination, frozenset(covered.values()))
         if len(sources) == 1:
             origin, original = next(iter(sources.items()))
-            if original.pack and origin != destination:
+            if isinstance(original, StickerPack) and origin != destination:
                 origin_ids = frozenset(
                     doc_id for source, doc_id in covered if source == origin
                 )
@@ -197,8 +180,128 @@ class StickerCopy:
             )
         )
 
+    async def create_from_video(
+        self,
+        media,
+        op,
+        chat_id,
+        message_id,
+        document_id,
+        start,
+        duration,
+        emoji,
+        destination,
+        title,
+        slug,
+        remember_sticker,
+        auto_install,
+        replace_id=None,
+    ):
+        target = (
+            require_owned(await self.catalog.load(destination)) if destination else None
+        )
+        original = None
+        keywords = None
+        if replace_id is not None:
+            if target is None:
+                raise StickerError("Select a pack to replace a video sticker.")
+            original = target.docs.get(replace_id)
+            attr = original and sticker_attr(original)
+            if (
+                not original
+                or original.mime_type != "video/webm"
+                or not attr
+                or not matches_pack(attr, target.pack)
+            ):
+                raise StickerError(
+                    "This video sticker is no longer in the selected pack."
+                )
+            emoji = "".join(dict.fromkeys(target.emoji.get(replace_id, ()))) or attr.alt
+            keywords = ",".join(target.keywords.get(replace_id, ())) or None
+        data, dimensions, _ = await clip_from_message(
+            media, op, chat_id, message_id, document_id, start, duration
+        )
+        op.message = "Uploading the video sticker to Telegram…"
+        uploaded = await self._upload_document(
+            op, "video/webm", [dimensions], emoji, data
+        )
+        item = tl.InputStickerSetItem(sticker_ref(uploaded), emoji, keywords=keywords)
+        prior_order = list(target.docs) if target else []
+        before = set(prior_order)
+        op.message = "Saving the sticker to the pack…"
+
+        target = await self._write_destination(
+            op,
+            item,
+            target,
+            before,
+            title=title,
+            slug=slug,
+            guard_source=partial(
+                load_video_document, media, chat_id, message_id, document_id
+            ),
+            original=original,
+        )
+        destination = str(target.pack.id)
+        self.catalog.remember(destination, target)
+        added = await self._added_document(
+            target, before, uploaded.id, "video/webm", data
+        )
+        if not added or (
+            original
+            and [added.id if i == original.id else i for i in prior_order]
+            != list(target.docs)
+        ):
+            raise Uncertain(
+                "Could not verify the new video sticker. Check the pack in Telegram before trying again."
+            )
+        op.result.update(destination=destination, slug=target.pack.short_name)
+        op.message = (
+            f"Video sticker replaced in {target.pack.title}."
+            if original
+            else f"Video sticker saved to {target.pack.title}."
+        )
+        await remember_sticker(op, destination, added.id)
+        if original:
+            cleanup = replace(op, kind="edit", result={})
+            try:
+                await self.edits.edit(cleanup, "forget", [("recent", original.id)])
+            except StickerError:
+                op.message += (
+                    " Could not confirm removal of the old sticker from Recent."
+                )
+        if auto_install:
+            saved_message = op.message
+            op.message = f"{saved_message} Checking your sticker picker…"
+            try:
+                await self.edits.ensure_installed(op, target.pack)
+            except StickerError as error:
+                op.message = f"{saved_message} Could not confirm the pack is in your sticker picker. {error}"
+            else:
+                op.message = f"{saved_message} The pack is in your sticker picker."
+                if archived := op.result.get("archived"):
+                    op.message += f" Telegram archived {len(archived)} other pack(s)."
+
+    async def _added_document(self, target, excluded, uploaded_id, mime_type, data):
+        candidates = [
+            doc
+            for doc in target.docs.values()
+            if doc.id not in excluded
+            and belongs(doc, target.pack)
+            and doc.mime_type == mime_type
+        ]
+        if match := next((doc for doc in candidates if doc.id == uploaded_id), None):
+            return match
+        for doc in candidates:
+            if doc.size == len(data):
+                try:
+                    if await self.media.original(str(target.pack.id), doc) == data:
+                        return doc
+                except StickerError:
+                    continue
+        return None
+
     async def _upload_sticker(self, op, doc, attr, data):
-        filename = f"sticker.{FORMATS[doc.mime_type]}"
         attributes = [
             a
             for a in doc.attributes
@@ -211,9 +314,16 @@ class StickerCopy:
                 ),
             )
         ]
-        attributes += [
+        return await self._upload_document(
+            op, doc.mime_type, attributes, attr.alt, data
+        )
+
+    async def _upload_document(self, op, mime_type, attributes, emoji, data):
+        filename = f"sticker.{FORMATS[mime_type]}"
+        attributes = [
+            *attributes,
             tl.DocumentAttributeFilename(filename),
-            tl.DocumentAttributeSticker(attr.alt, tl.InputStickerSetEmpty()),
+            tl.DocumentAttributeSticker(emoji, tl.InputStickerSetEmpty()),
         ]
         upload = await self.rpc.upload_bytes(op, data, filename)
         result = await self.rpc.write(
@@ -221,7 +331,7 @@ class StickerCopy:
             api.messages.UploadMediaRequest(
                 tl.InputPeerSelf(),
                 tl.InputMediaUploadedDocument(
-                    upload, doc.mime_type, attributes, force_file=True
+                    upload, mime_type, attributes, force_file=True
                 ),
             ),
         )
@@ -230,7 +340,9 @@ class StickerCopy:
             raise StickerError("Telegram did not return an uploaded sticker document.")
         return document
 
-    async def _write_destination(self, op, item, target, before, *, title, slug):
+    async def _write_destination(
+        self, op, item, target, before, *, title, slug, guard_source=None, original=None
+    ):
         ref = pack_ref(target.pack) if target else tl.InputStickerSetShortName(slug)
 
         async def verify_outcome():
@@ -244,36 +356,47 @@ class StickerCopy:
                 return result
             return None
 
-        async def guard_target():
-            current = await self.catalog.load_pack(ref)
-            require_owned(current)
-            if list(current.docs) != list(target.docs):
-                raise StickerError(
-                    "The destination changed in Telegram. Refresh before retrying."
-                )
+        async def guard():
+            if target:
+                current = await self.catalog.load_pack(ref)
+                require_owned(current)
+                if list(current.docs) != list(target.docs) or (
+                    original
+                    and (
+                        current.emoji.get(original.id) != target.emoji.get(original.id)
+                        or current.keywords.get(original.id)
+                        != target.keywords.get(original.id)
+                    )
+                ):
+                    raise StickerError(
+                        "The destination changed in Telegram. Refresh before retrying."
+                    )
+            if guard_source:
+                await guard_source()
 
-        request = (
-            api.stickers.AddStickerToSetRequest(ref, item)
-            if target
-            else api.stickers.CreateStickerSetRequest(
+        if original:
+            request = api.stickers.ReplaceStickerRequest(sticker_ref(original), item)
+        elif target:
+            request = api.stickers.AddStickerToSetRequest(ref, item)
+        else:
+            request = api.stickers.CreateStickerSetRequest(
                 tl.InputUserSelf(), title, slug, [item]
             )
-        )
         result = await self.rpc.write(
             op,
             request,
             reconcile=verify_outcome,
-            guard=guard_target if target else None,
+            guard=guard if target or guard_source else None,
         )
         if isinstance(result, tl.messages.StickerSet):
-            result = Collection.from_result(result, is_pack=True)
-        if not isinstance(result, Collection):
+            result = StickerPack.from_result(result)
+        if not isinstance(result, StickerPack):
             raise Uncertain(
-                "Telegram did not return the destination pack after the write. The original was not uninstalled."
+                "Telegram did not return the destination pack. Check it before trying again."
             )
         if not result.pack.creator:
             raise Uncertain(
-                "Could not confirm ownership of the destination. The original was not uninstalled."
+                "Could not confirm ownership of the destination. Check the pack before trying again."
             )
         return result
 

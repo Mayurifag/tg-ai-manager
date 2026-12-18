@@ -1,18 +1,93 @@
 import json
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any, Dict, List, Optional
 
 from src.infrastructure.db import BaseSqliteRepository
 from src.infrastructure.json_data import load_json
 from src.domain.errors import InheritedRuleError, InvalidRuleConfiguration
+from src.domain.models import AdCheck, Message
 from src.requests import BadRequest, parse_autoreact_config
 from src.rules.models import Rule, RuleType
+from src.users.models import User
+from src.users.sqlite_repo import SqliteUserRepository
+
+type RuleSnapshot = tuple[User | None, dict[RuleType, Rule]]
+
+AD_CHECK_RETENTION_DAYS = 30
+_AD_CHECK_CUTOFF = f"unixepoch('now', '-{AD_CHECK_RETENTION_DAYS} days')"
 
 
 class SqliteRuleRepository(BaseSqliteRepository):
     def __init__(self, db_path: str, *, user_id: int):
         super().__init__(db_path)
         self.user_id = user_id
+
+    async def save_ad_check(self, chat_id: int, msg: Message, result: AdCheck):
+        def save():
+            with self._connect() as conn:
+                conn.execute(
+                    "INSERT OR REPLACE INTO ad_checks (user_id, chat_id, message_id, edit_date, edited_text_hash, provider, outcome, probability, checked_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, unixepoch())",
+                    (
+                        self.user_id,
+                        chat_id,
+                        msg.id,
+                        msg.edit_date.isoformat() if msg.edit_date else None,
+                        msg.edited_text_hash,
+                        result.provider,
+                        result.outcome,
+                        result.probability,
+                    ),
+                )
+
+        await self._execute(save)
+
+    async def cleanup_ad_checks(self) -> None:
+        def cleanup():
+            with self._connect() as conn:
+                conn.execute(
+                    f"DELETE FROM ad_checks WHERE user_id = ? AND checked_at <= {_AD_CHECK_CUTOFF}",
+                    (self.user_id,),
+                )
+
+        await self._execute(cleanup)
+
+    async def attach_ad_checks(
+        self, chat_id: int, messages: list[Message]
+    ) -> list[Message]:
+        if not messages:
+            return messages
+
+        def fetch():
+            with self._connect() as conn:
+                marks = ",".join("?" for _ in messages)
+                checks: dict[tuple[int, str | None, str | None], list[AdCheck]] = {}
+                for row in conn.execute(
+                    "SELECT message_id, edit_date, edited_text_hash, provider, outcome, probability "
+                    "FROM ad_checks WHERE user_id = ? AND chat_id = ? "
+                    f"AND message_id IN ({marks}) AND likely(checked_at > {_AD_CHECK_CUTOFF}) "
+                    "ORDER BY message_id, provider",
+                    (self.user_id, chat_id, *(msg.id for msg in messages)),
+                ):
+                    key = row["message_id"], row["edit_date"], row["edited_text_hash"]
+                    checks.setdefault(key, []).append(
+                        AdCheck(row["provider"], row["outcome"], row["probability"])
+                    )
+                return checks
+
+        checks = await self._execute(fetch)
+        result = []
+        for msg in messages:
+            key = (
+                msg.id,
+                msg.edit_date.isoformat() if msg.edit_date else None,
+                msg.edited_text_hash,
+            )
+            current = tuple(checks.get(key, ()))
+            result.append(
+                msg if msg.ad_checks == current else replace(msg, ad_checks=current)
+            )
+        return result
 
     def _parse_config(
         self, config_str: Optional[str], rule_id: Optional[int] = None
@@ -160,23 +235,36 @@ class SqliteRuleRepository(BaseSqliteRepository):
 
         await self._execute(_observe)
 
-    async def get_by_chat_and_topic(
-        self, chat_id: int, topic_id: Optional[int] = None
-    ) -> List[Rule]:
+    def _effective_rules(self, conn, chat_id: int, topic_id: int | None):
+        rows = conn.execute(
+            """
+            SELECT * FROM rules
+            WHERE user_id = ? AND chat_id = ? AND (topic_id = ? OR topic_id IS NULL)
+            ORDER BY topic_id ASC NULLS FIRST
+            """,
+            (self.user_id, chat_id, topic_id),
+        )
+        return {rule.rule_type: rule for rule in map(self._row_to_rule, rows)}
+
+    async def get_effective_rules(
+        self, chat_id: int, topic_id: int | None
+    ) -> dict[RuleType, Rule]:
         def _fetch():
             with self._connect() as conn:
-                cursor = conn.execute(
-                    """
-                    SELECT *
-                    FROM rules
-                    WHERE user_id = ? AND chat_id = ? AND (topic_id = ? OR topic_id IS NULL)
-                    ORDER BY topic_id DESC NULLS LAST
-                """,
-                    (self.user_id, chat_id, topic_id),
-                )
-                return [self._row_to_rule(row) for row in cursor]
+                return self._effective_rules(conn, chat_id, topic_id)
 
         return await self._execute(_fetch)
+
+    async def get_snapshot(
+        self, users: SqliteUserRepository, chat_id: int, topic_id: int | None
+    ) -> RuleSnapshot:
+        def fetch():
+            with self._connect() as conn:
+                conn.execute("BEGIN")
+                user = users.read_user(conn, self.user_id)
+                return user, self._effective_rules(conn, chat_id, topic_id)
+
+        return await self._execute(fetch)
 
     async def get_all(self, *, rule_type: Optional[RuleType] = None) -> List[Rule]:
         def _fetch():

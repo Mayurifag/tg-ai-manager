@@ -282,12 +282,16 @@ window.addEventListener("pagehide", () => {
 });
 window.addEventListener("pageshow", (event) => {
   listPageActive = true;
+  scheduleCardRefresh();
   if (!event.persisted) void loadMoreChats();
 });
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) clearListRefreshTimer();
-  else if (listRefreshPending) void reconcileChatList();
-  else void loadMoreChats();
+  else {
+    scheduleCardRefresh();
+    if (listRefreshPending) void reconcileChatList();
+    else void loadMoreChats();
+  }
 });
 
 chatList.addEventListener("click", async (event) => {
@@ -335,6 +339,9 @@ chatList.addEventListener("click", async (event) => {
 
 function scheduleCardRefresh() {
   if (
+    !listPageActive ||
+    document.hidden ||
+    listRefreshPending ||
     cardRefreshTimer !== null ||
     refreshingList ||
     activeCardRefreshes >= MAX_CARD_REFRESHES
@@ -369,7 +376,13 @@ function reloadCard(chatId) {
 
 function flushCardRefreshes() {
   cardRefreshTimer = null;
-  if (refreshingList) return;
+  if (
+    !listPageActive ||
+    document.hidden ||
+    refreshingList ||
+    listRefreshPending
+  )
+    return;
   for (const [chatId, state] of cardRefreshes) {
     if (activeCardRefreshes >= MAX_CARD_REFRESHES) break;
     if (!state.dirty || state.inFlight) continue;

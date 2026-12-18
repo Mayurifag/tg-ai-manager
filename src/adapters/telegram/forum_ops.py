@@ -6,6 +6,7 @@ from typing import Any, AsyncIterator, List, Optional
 
 from telethon import functions, types
 from src.adapters.telegram.query_errors import unavailable
+from src.adapters.telegram.recovering_client import resolve_chat_peer
 from src.adapters.telethon_mappers import format_message_preview
 from src.domain.errors import AccountChanged
 from src.domain.models import Chat, ChatType, ForumTopicCursor, ForumTopicPage
@@ -48,19 +49,6 @@ class ForumOps:
             )
         )
 
-    async def get_forum_topics(
-        self,
-        chat_id: int,
-        limit: int = 20,
-        *,
-        is_current: Optional[Callable[[], bool]] = None,
-    ) -> List[Chat]:
-        return (
-            await self.get_forum_topics_page(
-                chat_id, limit=limit, is_current=is_current
-            )
-        ).topics
-
     async def get_forum_topics_page(
         self,
         chat_id: int,
@@ -79,10 +67,7 @@ class ForumOps:
         check()
         generation = self._topic_cache_generation
         try:
-            entity = await self.client.get_input_entity(chat_id)
-            check()
-            if not entity:
-                raise LookupError("Telegram did not return the forum")
+            entity = await resolve_chat_peer(self.client, chat_id)
             check()
             response = await self._fetch_forum_topics_response(entity, limit, cursor)
             check()
@@ -125,10 +110,7 @@ class ForumOps:
 
         check()
         try:
-            entity = await self.client.get_input_entity(chat_id)
-            check()
-            if not entity:
-                raise LookupError("Telegram did not return the forum")
+            entity = await resolve_chat_peer(self.client, chat_id)
             check()
             response = await self.client(
                 functions.messages.GetForumTopicsByIDRequest(
@@ -243,10 +225,7 @@ class ForumOps:
 
         check()
         try:
-            entity = await self.client.get_input_entity(chat_id)
-            check()
-            if not entity:
-                raise LookupError("Telegram did not return the forum")
+            entity = await resolve_chat_peer(self.client, chat_id)
             check()
             topics: dict[int, Chat] = {}
 
@@ -307,7 +286,7 @@ class ForumOps:
                     return cached[1]
                 self._topic_name_cache.pop(key, None)
                 generation = self._topic_cache_generation
-                entity = await self.client.get_input_entity(chat_id)
+                entity = await resolve_chat_peer(self.client, chat_id)
                 if not within_deadline():
                     return None
                 response = await self.client(

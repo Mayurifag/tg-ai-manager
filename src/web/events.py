@@ -6,7 +6,7 @@ from typing import Optional
 
 from quart import current_app
 
-from src.domain.models import SystemEvent
+from src.domain.models import AdCheck, SystemEvent
 from src.infrastructure.html import html_to_text
 from src.infrastructure.tasks import raise_if_task_stopped
 from src.infrastructure.json_data import json_serializer
@@ -14,6 +14,24 @@ from src.infrastructure.json_data import json_serializer
 MAX_EVENT_CLIENTS = 50
 EVENT_QUEUE_SIZE = 128
 RESYNC = json.dumps({"type": "resync_required"})
+
+
+def ad_check_payload(event: SystemEvent, result: AdCheck) -> dict:
+    msg = event.message_model
+    if msg is None or event.chat_id is None:
+        raise ValueError("An ad check requires a chat and message")
+    return {
+        "type": "ad_check",
+        "chat_id": str(event.chat_id),
+        "topic_id": event.topic_id,
+        "message_id": msg.id,
+        "edit_date": msg.edit_date.isoformat() if msg.edit_date else "",
+        "edited_text_hash": msg.edited_text_hash,
+        "provider": result.provider,
+        "retryable": result.retryable,
+        "label": result.label,
+        "title": result.title,
+    }
 
 
 @dataclass(eq=False)
@@ -91,6 +109,15 @@ class EventBroadcaster:
 
     def notify_brief_scan_changed(self, chat_id: int) -> None:
         self._notify_brief('{"type":"brief_scan_changed"}', chat_id)
+
+    def notify_ad_check(self, event: SystemEvent, result: AdCheck):
+        data = json.dumps(ad_check_payload(event, result))
+        for client in self._clients:
+            if client.chat_id == event.chat_id and client.topic_id in (
+                None,
+                event.topic_id,
+            ):
+                self._enqueue(client, data)
 
     def notify_brief_deletion(self, chat_id: int, fact_id: int | None) -> None:
         self._notify_brief(

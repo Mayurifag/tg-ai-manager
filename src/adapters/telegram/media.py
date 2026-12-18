@@ -4,7 +4,8 @@ import os
 import time
 from collections import Counter, OrderedDict
 from dataclasses import dataclass
-from typing import Any, AsyncIterator, Optional
+from collections.abc import AsyncGenerator, Buffer
+from typing import Any, Optional
 from weakref import WeakSet
 
 from telethon import errors, functions
@@ -18,7 +19,9 @@ from telethon.tl.types import (
     PhotoStrippedSize,
 )
 
+from src.adapters.telegram.media_cache import MediaStore
 from src.adapters.telegram.query_errors import unavailable
+from src.adapters.telegram.recovering_client import resolve_chat_peer
 from src.domain.errors import TelegramUnavailable
 from src.domain.models import MediaContent
 from src.infrastructure.logging import get_logger
@@ -60,10 +63,11 @@ class _BoundedBytesIO(io.BytesIO):
         super().__init__()
         self.limit = limit
 
-    def write(self, data: bytes) -> int:
-        if self.tell() + len(data) > self.limit:
-            raise MediaTooLarge("Media exceeds the in-memory download limit")
-        return super().write(data)
+    def write(self, data: Buffer, /) -> int:
+        with memoryview(data) as view:
+            if self.tell() + view.nbytes > self.limit:
+                raise MediaTooLarge("Media exceeds the in-memory download limit")
+            return super().write(view)
 
 
 async def _download_bytes(
@@ -72,6 +76,15 @@ async def _download_bytes(
     with _BoundedBytesIO(limit) as output:
         result = await download(*args, file=output, **kwargs)
         return output.getvalue() if result is not None else None
+
+
+def message_media_protected(message: Any) -> bool:
+    return bool(
+        getattr(message, "noforwards", False)
+        or getattr(message, "ttl_period", None)
+        or getattr(getattr(message, "chat", None), "noforwards", False)
+        or getattr(getattr(message, "media", None), "ttl_seconds", None)
+    )
 
 
 def _document_thumbnail(document: Any) -> Any:
@@ -116,7 +129,7 @@ def _image_mime_type(data: bytes) -> Optional[str]:
 class _StreamLease:
     """Own a stream slot even if the response is closed before iteration."""
 
-    def __init__(self, iterator: AsyncIterator[bytes], release) -> None:
+    def __init__(self, iterator: AsyncGenerator[bytes], release) -> None:
         self._iterator = iterator
         self._release = release
         self._closed = False
@@ -169,13 +182,21 @@ class _StreamLease:
             await self.aclose()
 
 
-class MediaManager:
-    """Bounded, process-local preview cache; no media is written to disk."""
+@dataclass(frozen=True, slots=True)
+class CachedMedia:
+    row_id: int
+    created: float
+    size: int
+    mime_type: str
 
+
+class MediaManager:
     def __init__(self, client: Any) -> None:
         self.client = client
         self._limit = max(1, int(os.getenv("CACHE_MAX_SIZE_MB", "128"))) * 1024 * 1024
-        self._cache: OrderedDict[tuple, tuple[float, MediaContent]] = OrderedDict()
+        self._store = MediaStore()
+        self._cache_write_lock = asyncio.Lock()
+        self._cache: OrderedDict[tuple, CachedMedia] = OrderedDict()
         self._cache_size = 0
         self._cache_counts = Counter()
         self._cache_report_at = time.monotonic() + 60
@@ -199,34 +220,64 @@ class MediaManager:
         self._stream_leases: set[_StreamLease] = set()
         self._closed = False
 
-    def _get(self, key: tuple) -> Optional[MediaContent]:
+    def _entry(self, key: tuple) -> CachedMedia | None:
         cached = self._cache.get(key)
         if cached is None:
             return None
-        if key[0] == "avatar" and time.monotonic() - cached[0] >= AVATAR_TTL:
+        if key[0] == "avatar" and time.monotonic() - cached.created >= AVATAR_TTL:
             self._invalidate(key)
             return None
         self._cache.move_to_end(key)
-        return cached[1]
+        return cached
 
-    def _put(self, key: tuple, item: MediaContent) -> None:
-        if item.data is None or len(item.data) > self._limit:
-            return
-        previous = self._cache.pop(key, None)
-        if previous and previous[1].data is not None:
-            self._cache_size -= len(previous[1].data)
-        while self._cache and self._cache_size + len(item.data) > self._limit:
+    async def _get(self, key: tuple) -> MediaContent | None:
+        entry = self._entry(key)
+        if entry is None:
+            return None
+        data = await self._store.get(entry.row_id)
+        if self._closed or self._cache.get(key) is not entry:
+            return None
+        if data is None:
+            self._invalidate(key)
+            return None
+        return MediaContent(data, entry.mime_type)
+
+    def _discard(self, entry: CachedMedia) -> None:
+        self._store.discard(entry.row_id)
+        self._cache_size -= entry.size
+
+    def _make_room(self, key: tuple, size: int) -> None:
+        if previous := self._cache.pop(key, None):
+            self._discard(previous)
+            self._unused_prefetch.discard(key)
+        while self._cache and self._cache_size + size > self._limit:
             old_key, old = self._cache.popitem(last=False)
             if old_key in self._unused_prefetch:
                 self._unused_prefetch.remove(old_key)
                 self._count("unused_prefetch_evicted")
-            self._cache_size -= len(old[1].data or b"")
-        self._cache[key] = (time.monotonic(), item)
-        if media_prefetch.get():
-            self._unused_prefetch.add(key)
-        else:
-            self._unused_prefetch.discard(key)
-        self._cache_size += len(item.data)
+            self._discard(old)
+
+    async def _put(self, key: tuple, cache_key: tuple, item: MediaContent) -> None:
+        if not item.data or len(item.data) > self._limit:
+            return
+        owner = asyncio.current_task()
+        async with self._cache_write_lock:
+            if self._closed or self._downloads.get(key) is not owner:
+                return
+            size = len(item.data)
+            self._make_room(cache_key, size)
+            row_id = await self._store.put(item.data)
+            if row_id is None:
+                return
+            if self._closed or self._downloads.get(key) is not owner:
+                self._store.discard(row_id)
+                return
+            self._cache[cache_key] = CachedMedia(
+                row_id, time.monotonic(), size, item.mime_type
+            )
+            if media_prefetch.get():
+                self._unused_prefetch.add(cache_key)
+            self._cache_size += size
 
     def _count(self, outcome: str) -> None:
         self._cache_counts[outcome] += 1
@@ -242,7 +293,9 @@ class MediaManager:
         if self._closed:
             raise RuntimeError("Media manager is closed")
         cache_key = immutable_cache_key if immutable_cache_key is not None else key
-        cached = self._get(cache_key)
+        cached = await self._get(cache_key)
+        if self._closed:
+            return None
         if cached is not None:
             self._count("prefetch_hit" if media_prefetch.get() else "foreground_hit")
             if not media_prefetch.get() and cache_key in self._unused_prefetch:
@@ -256,12 +309,8 @@ class MediaManager:
 
             async def run() -> Optional[MediaContent]:
                 item = await download()
-                if (
-                    item
-                    and not self._closed
-                    and self._downloads.get(key) is asyncio.current_task()
-                ):
-                    self._put(cache_key, item)
+                if item:
+                    await self._put(key, cache_key, item)
                 return item
 
             def finished(completed: asyncio.Task[Optional[MediaContent]]) -> None:
@@ -292,8 +341,8 @@ class MediaManager:
     def _invalidate(self, key: tuple) -> None:
         self._unused_prefetch.discard(key)
         item = self._cache.pop(key, None)
-        if item and item[1].data is not None:
-            self._cache_size -= len(item[1].data)
+        if item:
+            self._discard(item)
         # Let existing callers finish, but never reuse or cache an obsolete download.
         self._downloads.pop(key, None)
 
@@ -334,7 +383,7 @@ class MediaManager:
             or self._avatar_generations.get(chat_id, 0) > generation.revision
         ):
             # A later observation or photo event owns the current avatar.
-            if chat_id in self._avatar_entities or self._get(key) is not None:
+            if chat_id in self._avatar_entities or self._entry(key) is not None:
                 return f"/media/avatar/{chat_id}"
             return None
         # Even a first observation (including no photo) supersedes an older
@@ -432,7 +481,7 @@ class MediaManager:
         # shortcut: retry one invalidated lookup; revisit if busy chats routinely fail.
         for _ in range(MEDIA_LOOKUP_ATTEMPTS):
             generation = self.message_generation(chat_id)
-            peer = await self.client.get_input_entity(chat_id)
+            peer = await resolve_chat_peer(self.client, chat_id)
             messages = await self.client.get_messages(peer, ids=[message_id])
             if self._closed:
                 return None
@@ -463,7 +512,7 @@ class MediaManager:
                 entity = (
                     cached_entity[1]
                     if cached_entity is not None
-                    else await self.client.get_entity(chat_id)
+                    else await resolve_chat_peer(self.client, chat_id)
                 )
                 data = await _download_bytes(
                     self.client.download_profile_photo, entity, download_big=False
@@ -523,7 +572,7 @@ class MediaManager:
             if (
                 key not in self._preview_pending
                 and not self._preview_queue.full()
-                and self._get(("media", chat_id, message.id, "preview")) is None
+                and self._entry(("media", chat_id, message.id, "preview")) is None
             ):
                 self._preview_pending.add(key)
                 self._preview_queue.put_nowait((chat_id, message.id))
@@ -534,7 +583,7 @@ class MediaManager:
                 and message.sender_id
                 and key not in self._preview_pending
                 and not self._preview_queue.full()
-                and self._get(("avatar", message.sender_id)) is None
+                and self._entry(("avatar", message.sender_id)) is None
             ):
                 self._preview_pending.add(key)
                 self._preview_queue.put_nowait((message.sender_id, None))
@@ -582,7 +631,11 @@ class MediaManager:
                     return None
                 if isinstance(media, MessageMediaDocument):
                     document = media.document
-                    if size_type == "poster":
+                    if size_type == "poster" or (
+                        size_type == "preview"
+                        and getattr(document, "mime_type", "")
+                        == "application/x-tgsticker"
+                    ):
                         thumbnail = _document_thumbnail(document)
                         if thumbnail is None:
                             return None
@@ -591,8 +644,14 @@ class MediaManager:
                             current,
                             thumb=_thumbnail_selector(thumbnail),
                         )
-                        if isinstance(data, bytes) and data:
-                            return MediaContent(data=data, mime_type="image/jpeg")
+                        if (
+                            isinstance(thumbnail, PhotoSize)
+                            and data is not None
+                            and len(data) != thumbnail.size
+                        ):
+                            raise TelegramUnavailable()
+                        if data and (mime := _image_mime_type(data)):
+                            return MediaContent(data=data, mime_type=mime)
                         return None
                     sticker = any(
                         isinstance(attr, DocumentAttributeSticker)
@@ -609,6 +668,12 @@ class MediaManager:
                         or "application/octet-stream"
                     )
                     data = await _download_bytes(self.client.download_media, current)
+                    if (
+                        data is not None
+                        and (size := getattr(document, "size", None))
+                        and len(data) != size
+                    ):
+                        raise TelegramUnavailable()
                 else:
                     mime_type = "image/jpeg"
                     if size_type == "full":
@@ -666,7 +731,7 @@ class MediaManager:
 
     async def iter_document(
         self, chat_id: int, message_id: int, document: Any, start: int, length: int
-    ) -> AsyncIterator[bytes]:
+    ) -> AsyncGenerator[bytes]:
         remaining = length
         offset = start
         for attempt in range(2):
@@ -674,14 +739,20 @@ class MediaManager:
                 return
             block_size = min(512 * 1024, max(4096, 1 << (remaining - 1).bit_length()))
             skip = offset % block_size
-            iterator = self.client.iter_download(
-                document,
-                offset=offset - skip,
-                request_size=block_size,
-                file_size=document.size,
+            iterator = aiter(
+                self.client.iter_download(
+                    document,
+                    offset=offset - skip,
+                    request_size=block_size,
+                    file_size=document.size,
+                )
             )
             try:
-                async for chunk in iterator:
+                while remaining:
+                    async with asyncio.timeout(45):
+                        chunk = await anext(iterator, None)
+                    if not chunk:
+                        raise IOError("Telegram document stream ended early")
                     data = bytes(chunk[skip : skip + remaining])
                     skip = 0
                     remaining -= len(data)
@@ -689,7 +760,9 @@ class MediaManager:
                     yield data
                     if not remaining:
                         return
-                raise IOError("Telegram document stream ended early")
+            except OSError, errors.ServerError, errors.TimedOutError:
+                if attempt or self._closed:
+                    raise
             except (
                 errors.FileReferenceExpiredError,
                 errors.FileReferenceEmptyError,
@@ -698,7 +771,8 @@ class MediaManager:
             ):
                 if attempt:
                     raise
-                message = await self._message(chat_id, message_id, refresh=True)
+                async with asyncio.timeout(20):
+                    message = await self._message(chat_id, message_id, refresh=True)
                 media = getattr(message, "media", None)
                 replacement = (
                     media.document if isinstance(media, MessageMediaDocument) else None
@@ -811,6 +885,7 @@ class MediaManager:
                 self._preview_queue.task_done()
             self._preview_pending.clear()
             self._cache_size = 0
+            await self._store.close()
         for result in results:
             if isinstance(result, BaseException):
                 raise result

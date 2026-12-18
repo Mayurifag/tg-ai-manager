@@ -1,28 +1,15 @@
 import json
-import re
-import secrets
 from time import perf_counter
 
 import google.genai
 from google.genai import types
 
+from src.ai.email_masking import EmailMask
 from src.ai.prompts import prompt
 from src.infrastructure.json_data import load_json
 from src.infrastructure.logging import get_logger
 
 logger = get_logger(__name__)
-
-_EMAIL = re.compile(r"[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
-
-
-def _map_text(value, transform):
-    if isinstance(value, str):
-        return transform(value) if "@" in value else value
-    if isinstance(value, dict):
-        return {key: _map_text(item, transform) for key, item in value.items()}
-    if isinstance(value, list):
-        return [_map_text(item, transform) for item in value]
-    return value
 
 
 class GeminiJSON:
@@ -42,35 +29,18 @@ class GeminiJSON:
         max_tokens: int,
         json_schema: bool = False,
     ):
-        aliases = {}
-        originals = {}
-
-        def alias(match):
-            address = match[0]
-            if address not in aliases:
-                masked = f"{secrets.token_hex(6)}@example.invalid"
-                originals[masked] = address
-                aliases[address] = masked
-            return aliases[address]
-
-        def mask(value):
-            return _EMAIL.sub(alias, value)
-
-        content = _map_text(text, mask)
-        if isinstance(content, dict):
+        emails = EmailMask()
+        content = emails.mask(text)
+        if not isinstance(content, str):
             content = json.dumps(content, ensure_ascii=False, separators=(",", ":"))
-        schema_config = (
-            {"response_json_schema": schema}
-            if json_schema
-            else {"response_schema": schema}
-        )
         config = types.GenerateContentConfig(
             store=False,
             automatic_continuation=False,
-            system_instruction=_map_text(instruction, mask),
+            system_instruction=emails.text(instruction),
             response_mime_type="application/json",
             max_output_tokens=max_tokens,
-            **schema_config,
+            response_json_schema=schema if json_schema else None,
+            response_schema=None if json_schema else schema,
         )
         started = perf_counter()
         received = False
@@ -125,12 +95,7 @@ class GeminiJSON:
             result = load_json("".join(text_parts))
         except TypeError, ValueError:
             raise ValueError("Invalid Gemini JSON") from None
-        if originals:
-            return _map_text(
-                result,
-                lambda value: _EMAIL.sub(lambda m: originals.get(m[0], m[0]), value),
-            )
-        return result
+        return emails.restore(result)
 
     async def close(self) -> None:
         try:

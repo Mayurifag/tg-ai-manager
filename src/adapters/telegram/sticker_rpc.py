@@ -2,6 +2,7 @@ import asyncio
 
 from telethon import errors
 
+from src.infrastructure.tasks import raise_if_cancelled
 from src.infrastructure.telegram_queue import WriteQueueFull
 
 FILE_REFERENCE_ERRORS = (
@@ -14,6 +15,12 @@ FILE_REFERENCE_ERRORS = (
 
 class StickerError(Exception):
     pass
+
+
+class StickerReadUnavailable(StickerError):
+    def __init__(self, message, retry_after=None):
+        super().__init__(message)
+        self.retry_after = retry_after
 
 
 class Uncertain(StickerError):
@@ -54,12 +61,17 @@ class StickerRPC:
             async with asyncio.timeout(20):
                 return await self.client(request)
         except (errors.FloodWaitError, errors.FloodPremiumWaitError) as error:
-            raise StickerError(
-                f"Telegram requires a wait of {error.seconds}s. Try again after the wait."
+            raise StickerReadUnavailable(
+                f"Telegram requires a wait of {error.seconds}s. Try again after the wait.",
+                max(1, error.seconds),
+            ) from error
+        except (errors.ServerError, errors.TimedOutError, OSError) as error:
+            raise StickerReadUnavailable(
+                "Could not read from Telegram. Try again."
             ) from error
         except errors.RPCError as error:
             raise rpc_error(error) from error
-        except (OSError, ValueError) as error:
+        except ValueError as error:
             raise StickerError("Could not refresh from Telegram. Try again.") from error
         finally:
             self.check()
@@ -131,8 +143,7 @@ class StickerRPC:
             except asyncio.CancelledError:
                 if not future.done():
                     future.set_result(None)
-                if asyncio.current_task().cancelling():
-                    raise
+                raise_if_cancelled()
 
         await self.queue.enqueue(execute)
         return await future

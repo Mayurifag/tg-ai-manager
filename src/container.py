@@ -1,10 +1,11 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Callable, cast
 
-from quart import current_app, request
+from quart import current_app as app_proxy
 
 from src.domain.errors import AccountChanged
+from src.requests import request
 
 if TYPE_CHECKING:
     from src.adapters.telegram import TelethonAdapter
@@ -13,6 +14,14 @@ if TYPE_CHECKING:
     from src.rules.service import RuleService
     from src.users.sqlite_repo import SqliteUserRepository
     from src.web.account_runtime import AccountRuntime
+    from src.web.types import TypedQuart
+
+
+current_app = cast("TypedQuart", app_proxy)
+
+
+def get_app() -> TypedQuart:
+    return cast("TypedQuart", app_proxy._get_current_object())
 
 
 def get_account() -> AccountRuntime:

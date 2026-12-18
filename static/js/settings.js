@@ -53,7 +53,10 @@ async function patchSetting(payload) {
       return null;
     }
     if (!settingsStateUnconfirmed)
-      document.getElementById("settings-status").textContent = "Setting saved.";
+      document.getElementById("settings-status").textContent =
+        "debug_mode" in payload
+          ? "Debug mode saved. Reload this page to update the event panel and account controls."
+          : "Setting saved.";
     if (dialog) setStatus("Setting saved.");
     return true;
   } catch (e) {
@@ -83,10 +86,8 @@ window.toggleSetting = async function (key) {
   let unconfirmed = false;
   checkbox.disabled = true;
   try {
-    const payload = {};
     const next = checkbox.checked;
-    payload[key] = next;
-    const result = await patchSetting(payload);
+    const result = await patchSetting({ [key]: next });
     unconfirmed = result === null;
     if (unconfirmed) checkbox.indeterminate = true;
     else if (!result && checkbox.checked === next) checkbox.checked = !next;
@@ -115,86 +116,66 @@ window.closeModal = function (id) {
   if (dialog.open) dialog.close();
 };
 
-function finishDialogSave(dialog, session, input, value, clear = false) {
+window.saveField = async function (key, inputId) {
+  const input = document.getElementById(inputId);
+  const value = input.value;
+  const dialog = input.closest("dialog");
+  const session = dialogSessions.get(dialog);
+  if (!(await patchSetting({ [key]: value }))) return;
+  if (key === "autoread_bots") renderBotTags(value);
+  if (key === "autoread_regex") renderRegexDisplay(value);
+  if (key === "ai_prompt") renderAiPromptDisplay(value);
   if (!dialog.open || dialogSessions.get(dialog) !== session) return;
   if (input.value !== value) {
     dialog.querySelector(".modal-status").textContent =
       "Previous value saved. Save your newer changes.";
     return;
   }
-  if (clear) input.value = "";
   closeModal(dialog.id);
-}
-
-window.saveField = async function (key, inputId) {
-  const input = document.getElementById(inputId);
-  const val = input.value;
-  const dialog = document.getElementById(
-    inputId === "input-bots" ? "modal-bots" : "modal-regex",
-  );
-  const session = dialogSessions.get(dialog);
-  const payload = {};
-  payload[key] = val;
-  if (!(await patchSetting(payload))) return;
-  if (key === "autoread_bots") renderBotTags(val);
-  if (key === "autoread_regex") renderRegexDisplay(val);
-  finishDialogSave(dialog, session, input, val);
 };
 
 function renderBotTags(bots) {
-  const display = document.querySelector(
-    '.gs-display-card[data-tooltip*="usernames"] .gs-display-content',
-  );
-  if (!display) return;
-  if (!bots || !bots.trim()) {
+  const display = document.querySelector("#card-bots .gs-display-content");
+  const names = bots
+    .split(",")
+    .map((name) => name.trim())
+    .filter(Boolean);
+  if (!names.length) {
     display.innerHTML = '<span class="gs-none">None configured</span>';
     display.closest(".gs-display-card").classList.remove("has-content");
     return;
   }
-  const tags = bots
-    .split(",")
-    .filter((b) => b.trim())
-    .map(
-      (b) => `<span class="bot-tag">${window.TG.escapeHtml(b.trim())}</span>`,
-    )
+  const tags = names
+    .map((name) => `<span class="bot-tag">${window.TG.escapeHtml(name)}</span>`)
     .join("");
   display.innerHTML = `<div class="bot-tags">${tags}</div>`;
   display.closest(".gs-display-card").classList.add("has-content");
 }
 
 function renderRegexDisplay(regex) {
-  const display = document.querySelector(
-    '.gs-display-card[data-tooltip*="RegEx"] .gs-display-content',
-  );
-  if (!display) return;
-  if (!regex || !regex.trim()) {
+  const display = document.querySelector("#card-regex .gs-display-content");
+  if (!regex) {
     display.innerHTML = '<span class="gs-none">None configured</span>';
     display.closest(".gs-display-card").classList.remove("has-content");
     return;
   }
-  display.innerHTML = `<code class="regex-block">${window.TG.escapeHtml(regex)}</code>`;
+  const code = document.createElement("code");
+  code.className = "regex-block";
+  code.textContent = regex.trim() ? regex : JSON.stringify(regex);
+  display.replaceChildren(code);
   display.closest(".gs-display-card").classList.add("has-content");
 }
 
-window.saveAiPrompt = async function () {
-  const input = document.getElementById("input-ai-prompt");
-  const val = input.value;
-  const dialog = document.getElementById("modal-ai-prompt");
-  const session = dialogSessions.get(dialog);
-  if (!(await patchSetting({ ai_prompt: val }))) return;
-  renderAiPromptDisplay(val);
-  finishDialogSave(dialog, session, input, val);
-};
-
 function renderAiPromptDisplay(val) {
   const card = document.getElementById("card-ai-prompt");
-  if (!card) return;
   const display = card.querySelector(".gs-display-content");
-  if (!val || !val.trim()) {
+  if (!val.trim()) {
     display.innerHTML = '<span class="gs-none">Not configured</span>';
     card.classList.remove("has-content");
   } else {
-    const preview = val.length > 100 ? val.slice(0, 100) + "…" : val;
+    const chars = Array.from(val);
+    const preview =
+      chars.length > 100 ? chars.slice(0, 100).join("") + "…" : val;
     display.innerHTML = `<span>${window.TG.escapeHtml(preview)}</span>`;
     card.classList.add("has-content");
   }

@@ -9,11 +9,16 @@ from telethon import functions as api, types as tl, utils
 from src.adapters.telegram.sticker_rpc import StickerError
 
 LISTS = {"favorites", "recent"}
+COLLECTION_CACHE_LIMIT = 32
 FORMATS = {"image/webp": "webp", "application/x-tgsticker": "tgs", "video/webm": "webm"}
 
 
 def pack_ref(pack):
     return tl.InputStickerSetID(pack.id, pack.access_hash)
+
+
+def sticker_ref(doc: tl.Document) -> tl.InputDocument:
+    return tl.InputDocument(doc.id, doc.access_hash, doc.file_reference)
 
 
 def pack_version(pack):
@@ -31,7 +36,10 @@ def sticker_attr(doc):
 
 
 def belongs(doc, pack):
-    attr = sticker_attr(doc)
+    return matches_pack(sticker_attr(doc), pack)
+
+
+def matches_pack(attr, pack):
     ref = attr and attr.stickerset
     return (isinstance(ref, tl.InputStickerSetID) and ref.id == pack.id) or (
         isinstance(ref, tl.InputStickerSetShortName)
@@ -41,22 +49,30 @@ def belongs(doc, pack):
 
 @dataclass
 class Collection:
-    docs: dict
-    emoji: dict
-    pack: object = None
+    docs: dict[int, tl.Document]
+    emoji: dict[int, list[str]]
+
+
+@dataclass
+class StickerPack(Collection):
+    pack: tl.StickerSet
+    keywords: dict[int, list[str]]
 
     @classmethod
-    def from_result(cls, result, *, is_pack=False):
-        emoji = defaultdict(list)
-        for group in result.packs:
-            for doc_id in group.documents:
-                emoji[doc_id].append(group.emoticon)
-        docs = result.documents if is_pack else result.stickers
+    def from_result(cls, result: tl.messages.StickerSet):
         return cls(
-            {d.id: d for d in docs if isinstance(d, tl.Document)},
-            emoji,
-            result.set if is_pack else None,
+            *sticker_contents(result.documents, result.packs),
+            result.set,
+            {group.document_id: group.keyword for group in result.keywords},
         )
+
+
+def sticker_contents(documents, groups):
+    emoji = defaultdict(list)
+    for group in groups:
+        for doc_id in group.documents:
+            emoji[doc_id].append(group.emoticon)
+    return {d.id: d for d in documents if isinstance(d, tl.Document)}, emoji
 
 
 @dataclass(slots=True)
@@ -68,8 +84,9 @@ class PackCover:
 
 
 def require_owned(collection):
-    if not collection.pack or not collection.pack.creator:
+    if not isinstance(collection, StickerPack) or not collection.pack.creator:
         raise StickerError("Only packs you own can be edited.")
+    return collection
 
 
 def sticker_thumbnail(doc):
@@ -226,7 +243,8 @@ class StickerCatalog:
             if source == "favorites"
             else api.messages.GetRecentStickersRequest(0)
         )
-        result = Collection.from_result(await self._rpc.read(request))
+        response = await self._rpc.read(request)
+        result = Collection(*sticker_contents(response.stickers, response.packs))
         latest = self._lists.get(source)
         # A late reply must not replace a newer read of this list.
         if latest and latest[0] > revision:
@@ -259,31 +277,34 @@ class StickerCatalog:
             self._remember_collection(source, cached)
             return cached
 
-        latest, current = self._packs[pack.id]
-        if latest > revision and pack_snapshot(current) != pack_snapshot(result.set):
+        return self._accept_details(StickerPack.from_result(result), revision)
+
+    def _accept_details(self, collection, revision):
+        pack = collection.pack
+        source = str(pack.id)
+        latest, current = self._packs.get(pack.id, (-1, None))
+        if latest > revision and pack_snapshot(current) != pack_snapshot(pack):
             raise StickerError("Pack changed while loading. Try again.")
         if (cover := self._covers.get(pack.id)) and cover.observed > revision:
-            # Prefer the documents from the later lookup, including its file references.
             if newer := self._cached(source):
                 return newer
             raise StickerError("Pack changed while loading. Try again.")
-        collection = Collection.from_result(result, is_pack=True)
         self.remember(source, collection, revision=revision)
         return collection
 
     async def load_pack(self, ref):
-        return Collection.from_result(
-            await self._rpc.read(api.messages.GetStickerSetRequest(ref, 0)),
-            is_pack=True,
+        return StickerPack.from_result(
+            await self._rpc.read(api.messages.GetStickerSetRequest(ref, 0))
         )
 
     async def preview(self, ref):
+        revision = next(self._revisions)
         collection = await self.load_pack(ref)
-        pack = collection.pack
-        if pack.masks or pack.emojis:
+        if collection.pack.masks or collection.pack.emojis:
             raise StickerError("This sticker set is not available in the workspace.")
+        collection = self._accept_details(collection, revision)
+        pack = collection.pack
         source = str(pack.id)
-        self.remember(source, collection)
         installed = bool(self._summaries and self._summaries[1].get(pack.id, False))
         return {
             "pack": self._summary(pack, installed),
@@ -309,7 +330,7 @@ class StickerCatalog:
     def _remember_collection(self, source, collection):
         self._collections[source] = collection
         self._collections.move_to_end(source)
-        if len(self._collections) > 32:
+        if len(self._collections) > COLLECTION_CACHE_LIMIT:
             self._collections.popitem(last=False)
 
     async def items(self, source):

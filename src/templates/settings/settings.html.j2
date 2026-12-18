@@ -35,10 +35,18 @@
             </label>
 
             <label class="gs-card toggle-card"
-                data-tooltip="Enable right sidebar with live event stream and dry-run tools.">
+                data-tooltip="Show live events, rule dry runs, and manual Decisions checks.">
                 <input type="checkbox" id="t-debug" onchange="toggleSetting('debug_mode')" {% if settings.debug_mode %}checked{% endif %}>
                 <div class="gs-content">
                     <span class="gs-label">Debug Mode</span>
+                    <span class="gs-status-badge"></span>
+                </div>
+            </label>
+            <label class="gs-card toggle-card"
+                data-tooltip="When you save or replace a video sticker, add its pack to this account’s Telegram sticker picker.">
+                <input type="checkbox" id="auto_install_video_packs" onchange="toggleSetting('auto_install_video_packs')" {% if settings.auto_install_video_packs %}checked{% endif %}>
+                <div class="gs-content">
+                    <span class="gs-label">Auto-add sticker packs</span>
                     <span class="gs-status-badge"></span>
                 </div>
             </label>
@@ -46,19 +54,18 @@
 
         <p id="settings-status" role="status" aria-live="polite"></p>
         <div class="gs-expanded-row">
-            <div class="gs-display-card {{ 'has-content' if settings.autoread_bots else '' }}"
+            {% set bots = settings.autoread_bots.split(',') | map('trim') | select | list %}
+            <div id="card-bots" class="gs-display-card {{ 'has-content' if bots else '' }}"
                 data-tooltip="Messages from these usernames will be auto-read everywhere.">
                 <div class="gs-display-header">
                     <span>Autoread Users</span>
                     <button class="edit-icon-btn" onclick="openModal('modal-bots')" aria-label="Edit Autoread Users" aria-haspopup="dialog" aria-controls="modal-bots">✏️ Edit</button>
                 </div>
                 <div class="gs-display-content">
-                    {% if settings.autoread_bots %}
+                    {% if bots %}
                     <div class="bot-tags">
-                        {% for bot in settings.autoread_bots.split(',') %}
-                        {% if bot.strip() %}
-                        <span class="bot-tag">{{ bot.strip() }}</span>
-                        {% endif %}
+                        {% for bot in bots %}
+                        <span class="bot-tag">{{ bot }}</span>
                         {% endfor %}
                     </div>
                     {% else %}
@@ -67,7 +74,7 @@
                 </div>
             </div>
 
-            <div class="gs-display-card {{ 'has-content' if settings.autoread_regex else '' }}"
+            <div id="card-regex" class="gs-display-card {{ 'has-content' if settings.autoread_regex else '' }}"
                 data-tooltip="Auto-read messages matching this RegEx pattern.">
                 <div class="gs-display-header">
                     <span>Autoread Regex</span>
@@ -75,7 +82,7 @@
                 </div>
                 <div class="gs-display-content">
                     {% if settings.autoread_regex %}
-                    <code class="regex-block">{{ settings.autoread_regex }}</code>
+                    <code class="regex-block">{{ settings.autoread_regex if settings.autoread_regex.strip() else settings.autoread_regex | tojson }}</code>
                     {% else %}
                     <span class="gs-none">None configured</span>
                     {% endif %}
@@ -86,8 +93,11 @@
 
     <div class="section-card">
         <div style="font-size:1rem;font-weight:600;color:#ccc;margin-bottom:12px;">🤖 AI Configuration</div>
-        <p>Enabling AI Read for a chat or topic sends eligible message text to Google's Gemini API. The deployment shares one API key and model across all accounts. Requests may incur charges; long messages, timeouts, and invalid responses are skipped. A positive result still requires the selective unread safety check.</p>
-        <p>The app requests <code>store=false</code> for optional API logs, but this does not prevent Google's abuse-monitoring retention or other processing. Google may use unpaid-tier content to improve its products. See <a href="https://ai.google.dev/gemini-api/terms" target="_blank" rel="noopener noreferrer">Gemini API terms</a>.</p>
+        <p>In a chat or topic, choose Gemini or OpenAI Decisions under Auto-read ads. Automatic checks send eligible text or captions to the selected provider. Manual Decisions checks use OpenAI regardless of this setting. API usage is billed to the configured provider account.</p>
+        <p>The manager masks ordinary email addresses before sending text to either provider. Names and other identifying details can remain. Saved ad check results expire after {{ ad_check_retention_days }} days.</p>
+        <p>Decisions uses the server’s OPENAI_API_KEY and requires an ad probability of at least {{ '%.0f%%' | format(decisions_threshold * 100) }}.</p>
+        <p>Low scores, timeouts, and invalid responses leave the message unread. A positive result still requires the selective unread safety check.</p>
+        <p>The prompt below applies only to Gemini. The manager requests <code>store=false</code> for Gemini’s optional API logs. Google may still retain data for abuse monitoring and use unpaid-tier content to improve its products. See <a href="https://ai.google.dev/gemini-api/terms" target="_blank" rel="noopener noreferrer">Gemini API terms</a>.</p>
         <div class="gs-expanded-row">
             <div class="gs-display-card {{ 'has-content' if gemini_model else '' }}" id="card-ai-model">
                 <div class="gs-display-header">
@@ -115,14 +125,15 @@
                 </div>
             </div>
 
-            <div class="gs-display-card {{ 'has-content' if settings.ai_prompt else '' }}" id="card-ai-prompt">
+            {% set ai_prompt = settings.ai_prompt or '' %}
+            <div class="gs-display-card {{ 'has-content' if ai_prompt.strip() else '' }}" id="card-ai-prompt">
                 <div class="gs-display-header">
                     <span>AI Prompt</span>
                     <button class="edit-icon-btn" onclick="openModal('modal-ai-prompt')" aria-label="Edit AI Prompt" aria-haspopup="dialog" aria-controls="modal-ai-prompt">✏️ Edit</button>
                 </div>
                 <div class="gs-display-content">
-                    {% if settings.ai_prompt %}
-                    <span>{{ settings.ai_prompt[:100] }}{% if settings.ai_prompt | length > 100 %}…{% endif %}</span>
+                    {% if ai_prompt.strip() %}
+                    <span>{{ ai_prompt[:100] }}{% if ai_prompt | length > 100 %}…{% endif %}</span>
                     {% else %}
                     <span class="gs-none">Not configured</span>
                     {% endif %}
@@ -195,13 +206,13 @@
         </div>
         <div class="modal-body">
             <textarea id="input-ai-prompt" aria-label="AI prompt" aria-describedby="help-ai-prompt"
-                style="width:100%; height:120px; background:#2a2a2c; border:1px solid #444; color:#fff; border-radius:4px; padding:10px; font-family:monospace;">{{ settings.ai_prompt }}</textarea>
+                style="width:100%; height:120px; background:#2a2a2c; border:1px solid #444; color:#fff; border-radius:4px; padding:10px; font-family:monospace;">{{ ai_prompt }}</textarea>
             <div class="help-text" id="help-ai-prompt">System prompt sent to the AI model for context.</div>
             <p class="modal-status" role="status" aria-live="polite"></p>
         </div>
         <div class="modal-footer">
             <button class="btn-cancel" onclick="closeModal('modal-ai-prompt')">Cancel</button>
-            <button class="btn-save" onclick="saveAiPrompt()">Save</button>
+            <button class="btn-save" onclick="saveField('ai_prompt', 'input-ai-prompt')">Save</button>
         </div>
     </div>
 </dialog>

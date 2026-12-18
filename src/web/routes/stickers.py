@@ -1,9 +1,11 @@
 import re
+import sqlite3
 from base64 import b64encode
 from contextlib import aclosing
 
 from quart import (
     Blueprint,
+    Response,
     abort,
     current_app,
     jsonify,
@@ -14,10 +16,15 @@ from telethon import types as tl
 
 from src.adapters.telegram.media import MediaBusy, MediaTooLarge
 from src.adapters.telegram.sticker_catalog import LISTS, sticker_attr
-from src.adapters.telegram.sticker_rpc import StickerError
-from src.container import _get_tg_adapter, account_path
+from src.adapters.telegram.sticker_rpc import StickerError, StickerReadUnavailable
+from src.container import _get_tg_adapter, account_path, get_account, get_user_repo
 from src.domain.errors import AccountChanged
-from src.requests import require_account_token
+from src.requests import (
+    BadRequest,
+    require_account_token,
+    require_int,
+    validate_reaction,
+)
 from src.web.private_media import private_media
 
 stickers_bp = Blueprint("stickers", __name__)
@@ -66,6 +73,18 @@ def title(value):
     return value.strip()
 
 
+def pack_destination(body):
+    destination = body.get("destination")
+    if destination is not None:
+        return dict(destination=pack_id(destination), title=None, slug=None)
+    name, slug = title(body.get("title")), body.get("slug")
+    if not isinstance(slug, str) or not SLUG.fullmatch(slug) or "__" in slug:
+        raise StickerError(
+            "Use 1–64 English letters, digits or underscores for the link. Start with a letter and avoid double underscores."
+        )
+    return dict(destination=None, title=name, slug=slug)
+
+
 def parse_operation(body):
     kind = body.get("kind")
     if kind in ("scan", "uninstall"):
@@ -105,22 +124,10 @@ def parse_operation(body):
                     "This action is not allowed for the selected stickers."
                 )
             return kind, dict(action=action, entries=entries)
-        destination = body.get("destination")
-        name, slug = None, None
-        if destination is None:
-            name, slug = title(body.get("title")), body.get("slug")
-            if not isinstance(slug, str) or not SLUG.fullmatch(slug) or "__" in slug:
-                raise StickerError(
-                    "Use 1–64 English letters, digits or underscores for the link. Start with a letter and avoid double underscores."
-                )
-        else:
-            destination = pack_id(destination)
         return kind, dict(
             entries=entries,
-            destination=destination,
-            title=name,
-            slug=slug,
             install=body.get("install") is True,
+            **pack_destination(body),
         )
     raise StickerError("Unknown sticker action.")
 
@@ -128,6 +135,13 @@ def parse_operation(body):
 @stickers_bp.errorhandler(StickerError)
 async def invalid_action(error):
     return jsonify(error=str(error)), 400
+
+
+@stickers_bp.errorhandler(StickerReadUnavailable)
+async def unavailable_artwork(error):
+    if error.retry_after is not None:
+        return jsonify(error=str(error)), 429, {"Retry-After": str(error.retry_after)}
+    return jsonify(error=str(error)), 503
 
 
 @stickers_bp.errorhandler(MediaBusy)
@@ -151,17 +165,137 @@ async def packs():
     return jsonify(await workspace().summaries())
 
 
-@stickers_bp.get(
-    "/api/stickers/message/<int(signed=True):chat_id>/<int(signed=True):message_id>"
-)
-async def message_pack(chat_id, message_id):
+@stickers_bp.get("/api/stickers/dialog/<int(signed=True):chat_id>/destinations")
+async def video_destinations(chat_id):
     service = workspace()
-    document = await _get_tg_adapter().get_stream_document(chat_id, message_id)
+    repo, user_id = get_user_repo(), get_account().account_id
+    preferred = await repo.chat_sticker_pack(user_id, chat_id)
+    target = None
+    if "message_id" in request.args or "document_id" in request.args:
+        try:
+            msg_id = require_int({"msg_id": request.args.get("message_id")}, "msg_id")
+        except BadRequest as error:
+            raise StickerError("Invalid video message ID.") from error
+        target = await repo.video_sticker_target(
+            user_id,
+            chat_id,
+            msg_id,
+            int(pack_id(request.args.get("document_id"))),
+        )
+    return jsonify(packs=await service.summaries(), preferred=preferred, target=target)
+
+
+@stickers_bp.get(
+    "/api/stickers/message/<int(signed=True):chat_id>/<int(signed=True):msg_id>"
+)
+async def message_pack(chat_id, msg_id):
+    service = workspace()
+    document = await _get_tg_adapter().get_stream_document(chat_id, msg_id)
     attribute = sticker_attr(document) if document else None
     reference = getattr(attribute, "stickerset", None)
     if not isinstance(reference, (tl.InputStickerSetID, tl.InputStickerSetShortName)):
         return jsonify(error="This sticker has no pack."), 404
     return jsonify(await service.preview(reference))
+
+
+def video_clip(body, chat_id, msg_id):
+    if not isinstance(body, dict):
+        raise StickerError("Invalid video sticker request.")
+    start, duration = body.get("start"), body.get("duration")
+    if (
+        not isinstance(start, (int, float))
+        or isinstance(start, bool)
+        or not 0 <= start <= 86400
+    ):
+        raise StickerError("Enter a start time from 0 to 86,400 seconds.")
+    if (
+        not isinstance(duration, (int, float))
+        or isinstance(duration, bool)
+        or not 0.1 <= duration <= 3
+    ):
+        raise StickerError("Enter a clip length from 0.1 to 3 seconds.")
+    return dict(
+        chat_id=chat_id,
+        message_id=msg_id,
+        document_id=int(pack_id(body.get("document_id"))),
+        start=start,
+        duration=duration,
+    )
+
+
+@stickers_bp.post(
+    "/api/stickers/message/<int(signed=True):chat_id>/<int:msg_id>/video/preview"
+)
+async def video_preview(chat_id, msg_id):
+    service = workspace()
+    clip = video_clip(await request.get_json(silent=True), chat_id, msg_id)
+    data, seconds = await service.video_preview(**clip)
+    return current_app.response_class(
+        data,
+        mimetype="video/webm",
+        headers={"Cache-Control": "no-store", "X-Source-Duration": str(seconds)},
+    )
+
+
+@stickers_bp.post(
+    "/api/stickers/message/<int(signed=True):chat_id>/<int:msg_id>/video",
+    defaults={"replace": False},
+)
+@stickers_bp.post(
+    "/api/stickers/message/<int(signed=True):chat_id>/<int:msg_id>/video/replace",
+    defaults={"replace": True},
+)
+async def video_sticker(chat_id, msg_id, replace):
+    service = workspace()
+    body = await request.get_json(silent=True)
+    clip = video_clip(body, chat_id, msg_id)
+    if replace:
+        settings = dict(
+            destination=pack_id(body.get("destination")),
+            replace_id=int(pack_id(body.get("sticker_id"))),
+            title=None,
+            slug=None,
+            emoji=None,
+        )
+    else:
+        emoji = body.get("emoji")
+        try:
+            emoji = validate_reaction(emoji.strip() if isinstance(emoji, str) else None)
+        except BadRequest as error:
+            raise StickerError("Enter one emoji for the sticker.") from error
+        if emoji.isascii():
+            raise StickerError("Enter one emoji for the sticker.")
+        settings = dict(emoji=emoji, **pack_destination(body))
+    repo, user_id = get_user_repo(), get_account().account_id
+    user = await repo.get_user(user_id)
+    if user is None:
+        raise AccountChanged()
+
+    async def remember_sticker(op, destination, sticker_id):
+        try:
+            await repo.remember_video_sticker(
+                user_id,
+                chat_id,
+                msg_id,
+                clip["document_id"],
+                destination,
+                sticker_id,
+                clip["start"],
+                clip["duration"],
+            )
+        except sqlite3.Error:
+            op.message += " Could not remember the sticker for this video."
+
+    operation = service.start(
+        "video",
+        dict(
+            **clip,
+            remember_sticker=remember_sticker,
+            auto_install=user.auto_install_video_packs,
+            **settings,
+        ),
+    )
+    return jsonify(id=operation), 202
 
 
 @stickers_bp.get("/api/stickers/pack/<slug>")
@@ -185,13 +319,13 @@ async def grid_art():
     async def stream():
         try:
             async with aclosing(service.grid_artwork(entries)) as results:
-                async for source, doc_id, image in results:
+                async for source, doc_id, image, retry_after in results:
                     data = b64encode(image.data).decode() if image else None
-                    yield dumps([f"{source}/{doc_id}", data]) + "\n"
+                    yield dumps([f"{source}/{doc_id}", data, retry_after]) + "\n"
         except AccountChanged:
             return
 
-    response = current_app.response_class(stream(), mimetype="application/x-ndjson")
+    response = Response(stream(), mimetype="application/x-ndjson")
     response.headers["X-Accel-Buffering"] = "no"
     # The Telegram deadlines apply per lookup or download, not to the batch.
     response.timeout = None

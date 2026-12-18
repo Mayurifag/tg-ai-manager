@@ -1,6 +1,7 @@
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
+from hashlib import sha256
 from html import escape as html_escape
 from typing import List, Optional
 
@@ -69,7 +70,41 @@ class Reaction:
     custom_emoji_id: Optional[int] = None
 
 
-@dataclass
+@dataclass(frozen=True)
+class AdCheck:
+    provider: str
+    outcome: str
+    probability: float | None = None
+
+    @property
+    def retryable(self) -> bool:
+        return self.outcome in ("timeout", "failed")
+
+    @property
+    def label(self) -> str:
+        label = {
+            "ad": "Ad",
+            "not_ad": "Not an ad",
+            "below_cutoff": "Below cutoff",
+            "refused": "No verdict",
+            "timeout": "Check timed out",
+            "failed": "Check failed",
+        }[self.outcome]
+        if self.probability is None:
+            return label
+        return f"{label} · {self.probability * 100:g}%"
+
+    @property
+    def title(self) -> str:
+        provider = "OpenAI Decisions" if self.provider == "decisions" else "Gemini"
+        return f"{provider} ad check" + (
+            " · score is the probability of an ad"
+            if self.probability is not None
+            else ""
+        )
+
+
+@dataclass(slots=True)
 class Message:
     id: int
     text: str
@@ -121,7 +156,25 @@ class Message:
     # Raw Telegram text is for decisions; text contains sanitized presentation HTML.
     raw_text: Optional[str] = None
     edit_date: Optional[datetime] = None
+    ad_checks: tuple[AdCheck, ...] = ()
     can_comment: bool = False
+    sticker_source_id: Optional[str] = None
+    is_round_video: bool = False
+    sticker_pack_key: Optional[str] = None
+    voice_duration: int = 0
+    voice_waveform: tuple[int, ...] = ()
+
+    @property
+    def classification_text(self) -> str:
+        return self.raw_text if self.raw_text is not None else self.text
+
+    @property
+    def classification_hash(self) -> str:
+        return sha256(self.classification_text.encode()).hexdigest()
+
+    @property
+    def edited_text_hash(self) -> str | None:
+        return self.classification_hash if self.edit_date is not None else None
 
     @property
     def comment_target_id(self) -> Optional[int]:

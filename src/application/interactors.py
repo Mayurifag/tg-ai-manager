@@ -23,7 +23,11 @@ from src.domain.models import (
 )
 from src.infrastructure.action_logging import record_action
 from src.infrastructure.logging import get_logger
-from src.infrastructure.tasks import raise_if_task_stopped, run_media_prefetch
+from src.infrastructure.tasks import (
+    raise_if_cancelled,
+    raise_if_task_stopped,
+    run_media_prefetch,
+)
 
 
 CHAT_PAGE_SIZE = 20
@@ -86,10 +90,13 @@ class ChatInteractor:
         action_repo: ValkeyActionRepository,
         *,
         observe_dialogs: Callable[[int, dict[int, str]], Awaitable[None]] | None = None,
+        attach_ad_checks: Callable[[int, list[Message]], Awaitable[list[Message]]]
+        | None = None,
     ):
         self.repository = repository
         self.action_repo = action_repo
         self.observe_dialogs = observe_dialogs
+        self.attach_ad_checks = attach_ad_checks
         self._chat_snapshots = ChatSnapshots[tuple[List[Chat], int]]()
         self._chat_list: Optional[tuple[float, List[Chat]]] = None
         self._chat_list_revision = 0
@@ -118,9 +125,6 @@ class ChatInteractor:
             asyncio.Queue(maxsize=100)
         )
         self._prefetch_pending: set[tuple[int, int, Optional[int]]] = set()
-
-    async def initialize(self):
-        await self.repository.connect()
 
     async def shutdown(self):
         await self.repository.disconnect()
@@ -155,6 +159,11 @@ class ChatInteractor:
     def transcript_revision(self, chat_id: int, topic_id: Optional[int]) -> str:
         epoch, version = self._message_version(chat_id)
         return f"{self._transcript_scope}:{chat_id}:{topic_id}:{epoch}:{version}"
+
+    def ad_check_changed(self, chat_id: int, topic_id: int | None):
+        self._bump_message_version(chat_id)
+        self._messages.pop((chat_id, topic_id), None)
+        self._messages.pop((chat_id, None), None)
 
     def _message_version(self, chat_id: int) -> tuple[int, int]:
         return self._message_version_epoch, self._message_versions.get(chat_id, 0)
@@ -199,15 +208,12 @@ class ChatInteractor:
             check_current()
         stale = False
         if snapshot is None:
-            preview = self.navigation_preview() if navigation and not refresh else None
-            stale = preview is not None
-            chats = (
-                preview
-                if stale
-                else await self.get_chat_list(
+            chats = self.navigation_preview() if navigation and not refresh else None
+            stale = chats is not None
+            if chats is None:
+                chats = await self.get_chat_list(
                     refresh=refresh, check_current=check_current
                 )
-            )
             raise_if_task_stopped()
             if check_current is not None:
                 check_current()
@@ -340,9 +346,9 @@ class ChatInteractor:
                 if generation != self._chat_list_generation:
                     continue
                 if chat.type == ChatType.FORUM and topic_id is None:
-                    topics = await self.get_forum_topics(chat.id)
+                    page = await self.get_forum_topics_page(chat.id)
                     if generation == self._chat_list_generation:
-                        self.prefetch_topics(chat, topics[:5])
+                        self.prefetch_topics(chat, page.topics[:5])
                 else:
                     await self.get_chat_messages(chat.id, topic_id=topic_id)
             except Exception as error:
@@ -354,8 +360,7 @@ class ChatInteractor:
             except asyncio.CancelledError:
                 # An old repository's shared download can be cancelled when an
                 # account is switched without cancelling this worker itself.
-                if asyncio.current_task().cancelling():
-                    raise
+                raise_if_cancelled()
             finally:
                 self._prefetch_pending.discard((generation, chat.id, topic_id))
                 self._prefetch_queue.task_done()
@@ -561,9 +566,6 @@ class ChatInteractor:
         self._ensure_repository_current(repository)
         return authors
 
-    async def get_forum_topics(self, chat_id: int) -> List[Chat]:
-        return (await self.get_forum_topics_page(chat_id)).topics
-
     def _ensure_repository_current(self, repository: TelethonAdapter) -> None:
         raise_if_task_stopped()
         if self.repository is not repository or getattr(repository, "_retired", False):
@@ -698,6 +700,8 @@ class ChatInteractor:
                 repository, chat_id, topic_id, raw
             )
             self._ensure_repository_current(repository)
+            if self.attach_ad_checks:
+                raw = await self.attach_ad_checks(chat_id, raw)
             messages = group_messages_into_albums(raw)
             self._ensure_repository_current(repository)
             return messages
@@ -727,6 +731,8 @@ class ChatInteractor:
                 self._ensure_repository_current(repository)
                 if generation != self._chat_list_generation:
                     continue
+                if self.attach_ad_checks:
+                    raw = await self.attach_ad_checks(chat_id, raw)
                 messages = group_messages_into_albums(raw)
                 self._ensure_repository_current(repository)
                 if version != self._message_version(chat_id):

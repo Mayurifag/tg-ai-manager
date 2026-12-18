@@ -52,6 +52,7 @@
 
             <!-- Navigation Links -->
             <div class="sidebar-nav">
+                {% if config.MANUAL_ONLY %}<strong title="Automatic rules are off. Manual actions affect Telegram.">Local<span class="sidebar-label"> · Manual only</span></strong>{% endif %}
                 {% include "partials/account_nav.html.j2" %}
                 {% if current_account_id is not none %}
                 <a href="{{ account_path_prefix }}/stickers" class="setting-option sidebar-link" aria-label="Stickers" title="Stickers"{% if request.path == account_path_prefix ~ '/stickers' %} aria-current="page"{% endif %}>
@@ -91,6 +92,7 @@
 
         <!-- MAIN CONTENT -->
         <main class="main-content">
+            {% if account_token %}<p id="live-connection-status" role="status"></p>{% endif %}
             {% block content %}{% endblock %}
         </main>
 

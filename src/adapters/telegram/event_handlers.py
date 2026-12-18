@@ -5,7 +5,7 @@ from functools import partial
 from html import escape as html_escape
 from typing import TYPE_CHECKING, Any, List, Optional
 
-from telethon import types, utils
+from telethon import events, types, utils
 from telethon.tl.types import (
     MessageActionChatDeletePhoto,
     MessageActionChatEditPhoto,
@@ -16,6 +16,7 @@ from telethon.tl.types import (
 )
 
 from src.adapters.telethon_mappers import get_message_action_text
+from src.adapters.telegram.recovering_client import resolve_chat_peer
 from src.domain.models import Message, Reaction, SystemEvent
 from src.infrastructure.logging import get_logger
 from src.infrastructure.tasks import raise_if_task_stopped, run_with_task_deadline
@@ -40,6 +41,21 @@ def message_link(
     if topic_id is not None:
         link += f"/topic/{topic_id}"
     return link
+
+
+class _ChatAction(events.ChatAction):
+    @classmethod
+    def build(cls, update, others=None, self_id=None):
+        event = super().build(update, others, self_id)
+        if (
+            event is None
+            and isinstance(
+                update, (types.UpdateNewMessage, types.UpdateNewChannelMessage)
+            )
+            and isinstance(update.message, types.MessageService)
+        ):
+            return cls.Event(update.message)
+        return event
 
 
 class EventHandlers:
@@ -115,7 +131,9 @@ class EventHandlers:
             return fallback
 
         async def lookup() -> str:
-            entity = await self.client.get_entity(chat_id)
+            peer = await resolve_chat_peer(self.client, chat_id)
+            raise_if_task_stopped()
+            entity = await self.client.get_entity(peer)
             raise_if_task_stopped()
             return utils.get_display_name(entity) or fallback
 
@@ -162,14 +180,12 @@ class EventHandlers:
 
     def register_handlers(self, client: Any) -> None:
         """Register all Telethon event handlers on the given client."""
-        from telethon import events
-
         client.add_event_handler(self._handle_message, events.NewMessage())
         client.add_event_handler(
             partial(self._handle_message, edited=True), events.MessageEdited()
         )
         client.add_event_handler(self._handle_deleted_message, events.MessageDeleted())
-        client.add_event_handler(self._handle_chat_action, events.ChatAction())
+        client.add_event_handler(self._handle_chat_action, _ChatAction())
         client.add_event_handler(self._handle_other_updates)
 
     async def _handle_message(self, event: Any, *, edited: bool = False) -> None:
@@ -440,7 +456,9 @@ class EventHandlers:
 
         reactions = event.reactions
         if reactions.min:
-            messages = await self.client.get_messages(chat_id, ids=[event.msg_id])
+            peer = await resolve_chat_peer(self.client, chat_id)
+            raise_if_task_stopped()
+            messages = await self.client.get_messages(peer, ids=[event.msg_id])
             if not messages or not messages[0]:
                 return
             reactions = messages[0].reactions

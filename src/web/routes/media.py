@@ -5,6 +5,7 @@ from urllib.parse import quote
 
 from quart import (
     Blueprint,
+    Response,
     abort,
     current_app,
     make_response,
@@ -19,6 +20,7 @@ from werkzeug.utils import secure_filename
 
 from src.container import _get_tg_adapter, account_check, account_path
 from src.adapters.telegram.media import MediaBusy, MediaTooLarge
+from src.adapters.telegram.sticker_rpc import StickerError
 from src.domain.errors import AccountChanged, TelegramUnavailable
 from src.requests import BadRequest, query_values, require_int
 
@@ -82,9 +84,18 @@ async def get_message_media_poster(chat_id: int, msg_id: int):
 
 
 @media_bp.route("/media/stream/<int(signed=True):chat_id>/<int(signed=True):msg_id>")
-async def stream_document(chat_id: int, msg_id: int):
+@media_bp.get(
+    "/media/sticker-source/<int(signed=True):chat_id>/<int:msg_id>/<int:doc_id>"
+)
+async def stream_document(chat_id: int, msg_id: int, doc_id: int | None = None):
     adapter = _get_tg_adapter()
-    document = await adapter.get_stream_document(chat_id, msg_id)
+    if doc_id is None:
+        document = await adapter.get_stream_document(chat_id, msg_id)
+    else:
+        try:
+            document = await adapter.get_sticker_source(chat_id, msg_id, doc_id)
+        except StickerError as error:
+            return jsonify(error=str(error)), 400
     if (
         not document
         or not isinstance(getattr(document, "size", None), int)
@@ -157,7 +168,7 @@ async def stream_document(chat_id: int, msg_id: int):
     try:
         # Quart's make_response accepts async generators, but not arbitrary
         # async iterators such as the lease that owns our stream capacity.
-        response = current_app.response_class(stream)
+        response = Response(stream)
         response.status_code = 206 if raw_range else 200
         response.mimetype = response_mimetype
         if content_disposition:
@@ -214,20 +225,20 @@ async def visible_images(kind: str):
             mime = "image/jpeg"
         else:
             item = await adapter.get_custom_emoji_media(image_id)
-            data = (
-                item.data
-                if item
+            if (
+                item
                 and item.mime_type in INLINE_MEDIA_TYPES
                 and item.mime_type.startswith("image/")
-                else None
-            )
-            mime = item.mime_type if data else None
+            ):
+                data, mime = item.data, item.mime_type
+            else:
+                data, mime = None, None
         check()
         return data, mime
 
     if accept == "image/*" and len(ids) == 1:
         data, mime = await part(ids[0])
-        if not data:
+        if not data or not mime:
             abort(404)
         response = await private_media(data, mime)
         response.vary.update(("Accept", "X-Image-Scope"))
@@ -263,14 +274,14 @@ async def visible_images(kind: str):
                     task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
 
-        response = current_app.response_class(stream(), mimetype="application/x-ndjson")
+        response = Response(stream(), mimetype="application/x-ndjson")
         response.headers["X-Accel-Buffering"] = "no"
         response.vary.add("Accept")
         return response
 
     async def image_part(image_id):
         data, mime = await part(image_id)
-        if not data:
+        if not data or not mime:
             return b""
         field = f'Content-Disposition: form-data; name="{image_id}"'.encode()
         if (len(data) > 512 * 1024 and len(ids) > 1) or boundary in data:

@@ -59,39 +59,6 @@
   let sourceRequest = 0;
   let sourceFactId;
 
-  function trapModalFocus(dialog) {
-    dialog.addEventListener("keydown", (event) => {
-      if (event.key !== "Tab" || !dialog.matches(":modal")) return;
-      const focusable = [
-        ...dialog.querySelectorAll(
-          "a[href], button, input, select, textarea, summary, [tabindex]",
-        ),
-      ].filter(
-        (element) =>
-          element.tabIndex >= 0 &&
-          !element.matches(":disabled") &&
-          element.getClientRects().length &&
-          getComputedStyle(element).visibility !== "hidden",
-      );
-      if (!focusable.length) {
-        event.preventDefault();
-        dialog.focus();
-        return;
-      }
-      const index = focusable.indexOf(document.activeElement);
-      if (
-        (event.shiftKey && index <= 0) ||
-        (!event.shiftKey && index === focusable.length - 1)
-      ) {
-        event.preventDefault();
-        focusable[event.shiftKey ? focusable.length - 1 : 0].focus();
-      }
-    });
-  }
-
-  trapModalFocus(panel);
-  trapModalFocus(sourceDialog);
-
   function textNode(tag, text) {
     const node = document.createElement(tag);
     node.textContent = text;
@@ -354,12 +321,14 @@
     }
     const actions = document.createElement("div");
     actions.className = "brief-fact-actions";
-    const edit = button("Edit", () =>
-      startFactEdit(item, fact, factText, actions, edit),
-    );
+    const edit = button("Edit", () => startFactEdit(item, fact));
     edit.dataset.factAction = "edit";
     const remove = button("Delete", () => {
-      if (window.confirm("Delete this saved fact and its source quotes?"))
+      if (
+        window.confirm(
+          "Delete this fact and its saved quotes? The app keeps a fingerprint to prevent duplicates. Clear AI memory removes it.",
+        )
+      )
         void editFact(fact.id, { action: "remove" });
     });
     remove.dataset.factAction = "remove";
@@ -372,17 +341,51 @@
     return item;
   }
 
-  function startFactEdit(item, fact, factText, actions, editButton) {
+  function attachEditor(item, form) {
+    const text = item.querySelector(".brief-fact-text");
+    text.hidden = item.querySelector(".brief-fact-actions").hidden = true;
+    text.after(form);
+    item.closest("details[data-key]")?.setAttribute("open", "");
+  }
+
+  function renderCards(root, cards, reset = true) {
+    const editors = root.querySelectorAll(
+      reset ? ".brief-fact-editor" : ":scope > .brief-fact-editor",
+    );
+    const focused = document.activeElement;
+    if (reset) root.replaceChildren(...cards);
+    else root.append(...cards);
+    for (const form of editors) {
+      const item = root.querySelector(
+        `[data-fact-id="${form.dataset.editId}"]`,
+      );
+      const input = form.querySelector("textarea");
+      if (item) attachEditor(item, form);
+      else if (reset && input.value !== input.defaultValue) root.append(form);
+      if (form.contains(focused)) focused.focus({ preventScroll: true });
+    }
+  }
+
+  function closeEditor(form) {
+    const card = form.closest(".brief-fact");
+    form.remove();
+    if (!card) return;
+    card.querySelector(".brief-fact-text").hidden = false;
+    card.querySelector(".brief-fact-actions").hidden = false;
+    return card;
+  }
+
+  function startFactEdit(item, fact) {
     if (item.querySelector(".brief-fact-editor")) return;
-    factText.hidden = actions.hidden = true;
     const form = document.createElement("form");
     form.className = "brief-fact-editor";
+    form.dataset.editId = fact.id;
     const label = textNode("label", "Fact text");
     const input = document.createElement("textarea");
     input.rows = 3;
     input.maxLength = 360;
     input.required = true;
-    input.value = fact.text;
+    input.defaultValue = fact.text;
     label.append(input);
     const controls = document.createElement("div");
     controls.className = "brief-fact-editor-actions";
@@ -390,13 +393,12 @@
     save.type = "submit";
     save.className = "brief-button brief-primary";
     const cancel = button("Cancel", () => {
-      form.remove();
-      factText.hidden = actions.hidden = false;
-      editButton.focus();
+      const card = closeEditor(form);
+      (card?.querySelector('[data-fact-action="edit"]') || heading).focus();
     });
     controls.append(save, cancel);
     form.append(label, controls);
-    factText.after(form);
+    attachEditor(item, form);
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
       const value = input.value.trim();
@@ -410,7 +412,7 @@
         return;
       }
       input.disabled = save.disabled = cancel.disabled = true;
-      if (!(await editFact(fact.id, { action: "edit", value }))) {
+      if (!(await editFact(fact.id, { action: "edit", value }, form))) {
         input.disabled = save.disabled = cancel.disabled = false;
         input.focus();
       }
@@ -424,7 +426,7 @@
     if (serialized === lastFacts) return;
     lastFacts = serialized;
     const expanded = openDetails(factArea);
-    factArea.replaceChildren();
+    const cards = [];
     const groups = new Map();
     for (const fact of facts) {
       const key =
@@ -453,8 +455,9 @@
           more.append(factCard(fact, expanded));
         section.append(more);
       }
-      factArea.append(section);
+      cards.push(section);
     }
+    renderCards(factArea, cards);
   }
 
   function updateScanControls({ pollDelay = 1800, unavailable = false } = {}) {
@@ -514,6 +517,14 @@
       return;
     }
     if (detail.type === "event_stream_connected") {
+      if (eventStreamState === "disconnected") {
+        if (sourceDialog.open) void recheckSource();
+        archiveRequest++;
+        renderCards(archiveItems, []);
+        archiveCursor = null;
+        archiveMore.hidden = true;
+        if (archive.open) void loadArchive(true);
+      }
       eventStreamState = "connected";
     } else if (
       detail.type !== "brief_cooldown" &&
@@ -657,8 +668,12 @@
   async function applyDeletion(id) {
     memoryRequest++;
     archiveRequest++;
+    const focused = document.activeElement;
+    const wasEditing = focused?.closest(".brief-fact, .brief-fact-editor");
+    for (const form of panel.querySelectorAll(".brief-fact-editor")) {
+      if (id === null || form.dataset.editId === String(id)) form.remove();
+    }
     if (id === null) {
-      const focusedCard = document.activeElement?.closest(".brief-fact");
       invalidateSource();
       renderFacts([]);
       renderProfileDifferences([]);
@@ -668,18 +683,17 @@
       archiveCursor = null;
       archiveMore.hidden = true;
       archiveStatus.textContent = "No saved facts yet.";
-      if (focusedCard && !focusedCard.isConnected)
-        heading.focus({ preventScroll: true });
     } else {
       removeRenderedFact(id);
     }
+    if (wasEditing && !focused.isConnected)
+      heading.focus({ preventScroll: true });
     if (memoryLoaded || panel.open) await refreshMemory();
     if (id !== null && archive.open) await loadArchive(true);
   }
 
   function removeRenderedFact(id) {
     invalidateSource(id);
-    const focusedCard = document.activeElement?.closest(".brief-fact");
     renderFacts(JSON.parse(lastFacts ?? "[]").filter((fact) => fact.id !== id));
     renderProfileDifferences(
       JSON.parse(lastDifferences ?? "[]").filter(
@@ -691,17 +705,16 @@
     )) {
       details.closest(".brief-fact").remove();
     }
-    if (focusedCard && !focusedCard.isConnected)
-      heading.focus({ preventScroll: true });
   }
 
-  async function editFact(id, change) {
+  async function editFact(id, change, editor) {
     const focusedCard = document.activeElement?.closest(".brief-fact");
     const restoreFocus = focusedCard?.dataset.factId === String(id);
     const focusAction =
       document.activeElement?.dataset.factAction || change.action;
     try {
       await api(`/fact/${id}`, change);
+      if (editor) closeEditor(editor);
       if (change.action === "remove") {
         deletionChannel.postMessage(id);
         factStatus.textContent = "Fact removed.";
@@ -740,7 +753,7 @@
         () => version === archiveRequest,
         () => {
           reset = true;
-          archiveItems.replaceChildren();
+          renderCards(archiveItems, []);
           archiveCursor = null;
           archiveMore.hidden = true;
         },
@@ -749,9 +762,8 @@
       if (!snapshot || version !== archiveRequest) return;
       const { data } = snapshot;
       const expanded = openDetails(archiveItems);
-      if (reset) archiveItems.replaceChildren();
-      for (const fact of data.facts)
-        archiveItems.append(factCard(fact, expanded));
+      const cards = data.facts.map((fact) => factCard(fact, expanded));
+      renderCards(archiveItems, cards, reset);
       archiveCursor = data.next;
       archiveMore.hidden = !archiveCursor;
       archiveStatus.textContent = archiveItems.childElementCount
@@ -796,6 +808,31 @@
       ? element.querySelector(`[data-message-id="${id}"]`)
       : element;
     return target && target.dataset.deleted !== "true" ? target : null;
+  }
+
+  async function recheckSource() {
+    const match = sourceHash.exec(location.hash);
+    if (!match) return;
+    if (sourceSaved.hidden) return openSource();
+    const version = ++sourceRequest;
+    const [, factId, messageId] = match;
+    const previousStatus = sourceStatus.textContent;
+    const hadCurrent = !sourceCurrent.hidden;
+    sourceSaved.hidden = sourceCurrent.hidden = sourceJump.hidden = true;
+    sourceStatus.textContent = "Checking the saved quote…";
+    try {
+      const response = await briefHead(`/source/${factId}/${messageId}`);
+      if (version !== sourceRequest || !sourceDialog.open) return;
+      if (response.status === 404) return invalidateSource();
+      if (response.status !== 204) throw new Error();
+      sourceSaved.hidden = false;
+      sourceCurrent.hidden = !hadCurrent;
+      sourceJump.hidden = !hadCurrent || !transcriptSource(messageId);
+      sourceStatus.textContent = previousStatus;
+    } catch {
+      if (version === sourceRequest)
+        resetSource("Could not verify the saved source. Try again.");
+    }
   }
 
   async function openSource() {

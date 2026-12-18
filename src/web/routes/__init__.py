@@ -1,12 +1,13 @@
 from urllib.parse import urlsplit
 
-from quart import Quart, abort, jsonify, redirect, request
+from quart import Blueprint, Response, abort, jsonify, redirect, render_template
 
 from src.container import _get_tg_adapter, account_path
 from src.domain.errors import AccountChanged, TelegramUnavailable
 from src.infrastructure.logging import get_logger
 from src.infrastructure.security import SecretStorageError
-from src.requests import BadRequest, require_account_token, require_int
+from src.requests import BadRequest, request, require_account_token, require_int
+from src.web.types import TypedQuart
 from src.domain.errors import InvalidRuleConfiguration
 from src.web.routes.accounts import accounts_bp, combined_scope_is_current
 from src.web.routes.auth import auth_bp
@@ -22,7 +23,15 @@ from src.web.routes.events import events_bp
 logger = get_logger(__name__)
 
 
-def register_routes(app: Quart):
+def register_routes(app: TypedQuart):
+    app.register_blueprint(
+        Blueprint(
+            "voice",
+            __name__,
+            static_folder="/opt/voice",
+            static_url_path="/static/voice",
+        )
+    )
     app.register_blueprint(accounts_bp)
     for bp in (
         auth_bp,
@@ -74,6 +83,19 @@ def register_routes(app: Quart):
         message = "Telegram is temporarily unavailable. Try again later."
         if request_path().startswith("/api/"):
             response = jsonify({"error": message})
+        elif request.method == "GET" and request.endpoint in {
+            "chat.index",
+            "chat.chat_view",
+            "chat.topic_view",
+            "forum.forum_view",
+        }:
+            response = app.response_class(
+                await render_template(
+                    "auth/reconnecting.html.j2",
+                    read_failed=True,
+                    retry_after=error.retry_after,
+                )
+            )
         else:
             response = app.response_class(message, mimetype="text/plain")
         response.status_code = status
@@ -91,7 +113,7 @@ def register_routes(app: Quart):
             return jsonify(error=message, code="not_sent"), 409
         if request_path().startswith("/api/"):
             return jsonify({"error": message}), 409
-        return app.response_class(message, status=409, mimetype="text/plain")
+        return Response(message, status=409, mimetype="text/plain")
 
     @app.errorhandler(InvalidRuleConfiguration)
     async def invalid_rule_configuration(error):
@@ -181,10 +203,20 @@ def register_routes(app: Quart):
             return
 
         adapter = _get_tg_adapter()
-        # If not connected, force login
-        if not adapter or not adapter.is_connected():
+        if not adapter or (
+            not adapter.is_connected()
+            and request.endpoint != "stickers.operation_status"
+        ):
             if path.startswith("/api/"):
-                return jsonify({"error": "Telegram account is not connected"}), 503
+                body = {"error": "Telegram account is not connected"}
+                if request.endpoint == "chat.send_message":
+                    body["code"] = "not_sent"
+                return jsonify(body), 503
+            if path.startswith("/media/"):
+                return "", 503
+            if request._account_scope.account_id in app.saved_account_labels:
+                request._account_adapter = adapter
+                return await render_template("auth/reconnecting.html.j2"), 503
             return redirect(account_path("/login"))
         request._account_adapter = adapter
 
@@ -214,10 +246,13 @@ def register_routes(app: Quart):
         require_account_token(adapter)
         if request.endpoint in {
             "chat.send_message",
+            "chat.polish_voice",
+            "settings.api_debug_decisions",
             "settings.api_debug_process",
             "brief.suggest_replies",
             "brief.save_profile",
             "brief.scan",
+            "stickers.video_preview",
         }:
             return
         # Receive the body before taking the lock so a slow client cannot

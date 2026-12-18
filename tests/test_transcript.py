@@ -10,6 +10,7 @@ from quart import request
 from telethon import TelegramClient, events, types
 from telethon.sessions import MemorySession
 
+from src.adapters.telegram.chat_query_ops import ChatQueryOps
 from src.adapters.telegram.event_handlers import EventHandlers
 from src.adapters.telegram.media import MediaManager
 from src.adapters.telegram.message_parser import MessageParser
@@ -53,7 +54,12 @@ class TranscriptStream(unittest.IsolatedAsyncioTestCase):
             account_id=1,
             tg_adapter=self.adapter,
             chat_interactor=ChatInteractor(self.adapter, None),
-            rule_service=SimpleNamespace(get_effective_rules=self.empty),
+            rule_service=SimpleNamespace(
+                rule_repo=SimpleNamespace(get_effective_rules=self.empty),
+                openai_api_key=None,
+                gemini_api_key=None,
+                gemini_model=None,
+            ),
             events=EventBroadcaster(prefix="/accounts/1"),
         )
 
@@ -225,7 +231,7 @@ class TranscriptStream(unittest.IsolatedAsyncioTestCase):
         async with self.app.test_app(), asyncio.timeout(3):
             with patch("src.web.routes.chat.SEND_CONFIRMATION_TIMEOUT", 0.01):
                 response = await self.app.test_client().post(
-                    "/accounts/1/api/chat/42/messages",
+                    "/accounts/1/api/chat/-42/messages",
                     headers=self.mutation_headers(),
                     json={"text": "Draft"},
                 )
@@ -289,7 +295,7 @@ class TranscriptStream(unittest.IsolatedAsyncioTestCase):
         async with self.app.test_app(), asyncio.timeout(3):
             with patch("src.web.routes.chat.SEND_CONFIRMATION_TIMEOUT", 0.05):
                 response = await self.app.test_client().post(
-                    "/accounts/1/api/chat/42/messages",
+                    "/accounts/1/api/chat/-42/messages",
                     headers=self.mutation_headers(),
                     json={"text": "Draft"},
                 )
@@ -360,7 +366,7 @@ class TranscriptStream(unittest.IsolatedAsyncioTestCase):
                 poster = await client.get("/accounts/1/media/42/2/poster")
         html = await page.get_data(as_text=True)
         self.assertEqual(page.status_code, 200, html)
-        self.assertIn('poster="/accounts/1/media/42/2/poster"', html)
+        self.assertIn('data-preview="/accounts/1/media/42/2/poster"', html)
         self.assertIn('src="/accounts/1/media/stream/42/2"', html)
         self.assertEqual(poster.status_code, 200)
         self.assertEqual(poster.mimetype, "image/jpeg")
@@ -380,8 +386,13 @@ class TranscriptStream(unittest.IsolatedAsyncioTestCase):
         self.adapter.get_stream_document = AsyncMock(return_value=document)
         self.adapter.stream_document = media.open_document_stream
         reads = []
+        interrupted_offsets = []
 
         async def read(_, rpc):
+            if rpc.offset == 524288 and rpc.limit == 524288:
+                interrupted_offsets.append(rpc.offset)
+                if len(interrupted_offsets) == 1:
+                    raise ConnectionResetError
             block = data[rpc.offset : rpc.offset + rpc.limit]
             reads.append(len(block))
             return SimpleNamespace(bytes=block)
@@ -406,6 +417,7 @@ class TranscriptStream(unittest.IsolatedAsyncioTestCase):
                         )
                         self.assertEqual(await response.get_data(), data[start:end])
                         self.assertLessEqual(sum(reads), budget)
+        self.assertEqual(interrupted_offsets, [524288, 524288])
 
     async def test_video_sticker_autoplays_with_custom_reaction_fallback(self):
         sticker = self.message(2, "")
@@ -425,7 +437,8 @@ class TranscriptStream(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("hover-reaction", html)
         self.assertIn('class="reaction-pill', html)
         video = re.search(r'<video class="message-sticker"[^>]*>', html).group()
-        self.assertIn(" autoplay", video)
+        self.assertIn('data-animation="/accounts/1/media/42/2"', video)
+        self.assertNotIn(" autoplay", video)
         self.assertNotIn(" controls", video)
         self.assertIn(
             'class="sticker-pack-trigger" data-msg-id="2"',
@@ -436,6 +449,36 @@ class TranscriptStream(unittest.IsolatedAsyncioTestCase):
             'data-media-src="/accounts/1/media/custom_emoji/5217979398820499845" alt="⭐"',
             html,
         )
+
+    async def test_reply_preview_resolves_only_in_the_original_chat(self):
+        peer = types.PeerChannel(42)
+        messages = [
+            types.Message(
+                number,
+                peer,
+                date=datetime.now(UTC),
+                message="Reply",
+                reply_to=types.MessageReplyHeader(
+                    reply_to_msg_id=1, reply_to_peer_id=origin
+                ),
+            )
+            for number, origin in ((3, types.PeerChannel(43)), (2, None))
+        ]
+        messages.append(types.Message(1, peer, date=datetime.now(UTC), message="Local"))
+        client = SimpleNamespace(
+            get_input_entity=AsyncMock(return_value=types.InputPeerChannel(42, 1)),
+            get_messages=AsyncMock(return_value=messages),
+        )
+        media = MediaManager(client)
+        self.addAsyncCleanup(media.close)
+        query = ChatQueryOps(client, MessageParser(client, media), media)
+
+        external, local, _ = await query.get_messages(-1000000000042)
+
+        self.assertIsNone(external.reply_to_msg_id)
+        self.assertIsNone(external.reply_to_text)
+        self.assertEqual(local.reply_to_msg_id, 1)
+        self.assertEqual(local.reply_to_text, "Local")
 
     async def test_parser_marks_stickers_that_belong_to_a_pack(self):
         media = MediaManager(SimpleNamespace())
@@ -568,7 +611,9 @@ class VideoPoster(unittest.IsolatedAsyncioTestCase):
                 document=SimpleNamespace(
                     attributes=[],
                     mime_type="video/mp4",
-                    thumbs=[types.PhotoSize("x", 640, 360, 12)],
+                    thumbs=[
+                        types.PhotoSize("x", 640, 360, len(b"\xff\xd8poster\xff\xd9"))
+                    ],
                 )
             ),
         )

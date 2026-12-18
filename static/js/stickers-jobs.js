@@ -42,6 +42,7 @@ function paintStatus(target, state, actions = []) {
 export function createStickerJobs({ refresh, onRemoved, showResults }) {
   let writing = false;
   let scanning = false;
+  const removedSinceScan = new Set();
 
   async function write(operation, { path, after } = {}) {
     if (writing) {
@@ -56,7 +57,10 @@ export function createStickerJobs({ refresh, onRemoved, showResults }) {
     try {
       const { id } = await json(path ?? "operations", path ? {} : operation);
       const state = await poll(id, (value) => paintStatus(status, value));
-      if (state.removed?.length) onRemoved(state.removed);
+      if (state.removed?.length) {
+        for (const id of state.removed) removedSinceScan.add(id);
+        onRemoved(removedSinceScan);
+      }
       if (state.retry)
         actions.push(
           button("Retry failed items", () =>
@@ -98,6 +102,7 @@ export function createStickerJobs({ refresh, onRemoved, showResults }) {
   async function scan(sources) {
     if (scanning) return;
     scanning = true;
+    removedSinceScan.clear();
     error();
     const target = $("scan");
     paintStatus(target, { message: "Starting duplicate scan…" });
@@ -115,7 +120,7 @@ export function createStickerJobs({ refresh, onRemoved, showResults }) {
       );
       if (state.state === "done")
         paintStatus(target, state, [
-          button("Show results", () => showResults(state)),
+          button("Show results", () => showResults(state, removedSinceScan)),
         ]);
     } catch (e) {
       paintStatus(target, { message: e.message });

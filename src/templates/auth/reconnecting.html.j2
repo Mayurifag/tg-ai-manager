@@ -1,0 +1,17 @@
+{% extends "base.html.j2" %}
+{% block title %}{{ 'Telegram unavailable' if read_failed else 'Reconnecting to Telegram' }}{% endblock %}
+{% block content %}
+{% if read_failed %}
+<section>
+    <h1>Could not load this page from Telegram</h1>
+    <p>{% if retry_after %}Telegram asked the manager to wait {{ retry_after }} seconds.{% else %}Telegram did not return the requested data.{% endif %}</p>
+    <a href="">Try this page again</a>
+</section>
+{% else %}
+<section id="account-reconnecting">
+    <h1>Reconnecting to Telegram</h1>
+    <p>Your account is saved. This page will reopen when the connection is ready.</p>
+    <p>If you signed out of this session in Telegram, <a href="{{ account_path_prefix }}/login">link the account again</a>.</p>
+</section>
+{% endif %}
+{% endblock %}

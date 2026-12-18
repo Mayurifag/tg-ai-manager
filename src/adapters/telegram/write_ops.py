@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any, Optional
 from telethon import errors, functions, types, utils
 
 from src.adapters.telegram.read_ops import ReadOps
+from src.adapters.telegram.recovering_client import resolve_chat_peer
 from src.domain.errors import ReactionBlocked
 from src.domain.models import Message, SystemEvent
 from src.infrastructure.logging import get_logger
@@ -50,14 +51,11 @@ class WriteOps:
         parser: "MessageParser",
         write_queue: Any,
         dispatch_fn: Optional[Callable[[SystemEvent], Awaitable[None]]],
-        *,
-        is_current: Optional[Callable[[], bool]] = None,
     ) -> None:
         self.client = client
         self._parser = parser
         self._write_queue = write_queue
         self._dispatch_fn = dispatch_fn
-        self._is_current = is_current
         self._pending_automatic_reactions: set[tuple[int, int, str]] = set()
         self._uncertain_reactions: set[tuple[int, int]] = set()
         self._reaction_retry_at = 0.0
@@ -105,6 +103,7 @@ class WriteOps:
         selective: bool,
         chat_name: str,
         topic_name: Optional[str],
+        classified_text: str | None = None,
     ) -> bool:
         return await self._read_ops.mark_automatic_as_read(
             chat_id,
@@ -115,19 +114,7 @@ class WriteOps:
             selective=selective,
             chat_name=chat_name,
             topic_name=topic_name,
-        )
-
-    async def can_selectively_read(
-        self,
-        chat_id: int,
-        topic_id: Optional[int],
-        message_id: int,
-        *,
-        is_current: Optional[Callable[[], bool]] = None,
-    ) -> bool:
-        is_current = is_current or self._is_current
-        return await self._read_ops.can_selectively_read(
-            chat_id, topic_id, message_id, is_current=is_current
+            classified_text=classified_text,
         )
 
     async def queue_message(
@@ -157,9 +144,7 @@ class WriteOps:
             try:
                 if self._closed:
                     return
-                entity = await self.client.get_input_entity(chat_id)
-                if not entity:
-                    raise LookupError("Telegram did not return the chat")
+                entity = await resolve_chat_peer(self.client, chat_id)
                 if completion.done() or self._closed:
                     return
                 message.send_started = True
@@ -364,7 +349,7 @@ class WriteOps:
 
         async def perform() -> tuple[Optional[bool], Any, Any]:
             nonlocal rpc_started
-            already_chosen = False
+            new_reactions = None
             try:
                 with task_deadline(preflight_deadline, cancel_with=owner):
                     async with asyncio.timeout_at(preflight_deadline) as timeout:
@@ -377,7 +362,7 @@ class WriteOps:
                             if not valid:
                                 return False, None, None
                         raise_if_task_stopped()
-                        entity = await self.client.get_input_entity(chat_id)
+                        entity = await resolve_chat_peer(self.client, chat_id)
                         raise_if_task_stopped()
                         target = (
                             types.ReactionCustomEmoji(document_id=int(emoji))
@@ -400,10 +385,7 @@ class WriteOps:
                         ]
                         found = target in chosen
                         raise_if_task_stopped()
-                        if validate and found:
-                            # Automatic reactions express desired state.
-                            already_chosen = True
-                        else:
+                        if not (validate and found):
                             new_reactions = [
                                 reaction for reaction in chosen if reaction != target
                             ]
@@ -437,7 +419,7 @@ class WriteOps:
 
             if self._closed:
                 return False, None, None
-            if already_chosen:
+            if new_reactions is None:
                 return True, None, None
 
             try:

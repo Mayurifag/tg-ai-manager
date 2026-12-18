@@ -1,0 +1,31 @@
+.clip-timeline,
+.clip-timeline video {
+  position: relative;
+}
+
+canvas.video-cutout {
+  position: absolute;
+  pointer-events: none;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  object-fit: contain;
+  border-radius: 8px;
+}
+
+video[data-cutout]:not(:fullscreen) {
+  object-position: -100000px -100000px;
+  background-color: transparent;
+}
+
+video[data-round] {
+  clip-path: circle(closest-side);
+  object-fit: cover;
+}
+
+.clip-timeline video[data-round] {
+  width: auto;
+  max-width: 100%;
+  aspect-ratio: 1;
+  justify-self: center;
+}

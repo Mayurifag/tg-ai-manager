@@ -118,6 +118,30 @@
   font-weight: normal;
 }
 
+.ad-check {
+  display: inline-block;
+  margin: 0.25em 0.35em;
+  padding: 0.12em 0.45em;
+  border: 1px solid currentColor;
+  border-radius: 0.4em;
+  color: var(--text-muted);
+  font-size: 0.75rem;
+  white-space: nowrap;
+}
+
+.debug-decisions {
+  background: transparent;
+  cursor: pointer;
+}
+
+.debug-decisions[aria-disabled] {
+  cursor: wait;
+}
+
+.messages-container:not([data-decisions-available]) .debug-decisions {
+  display: none;
+}
+
 .time {
   display: block;
   font-size: 0.75rem;
@@ -516,6 +540,16 @@
   font-size: 0.75rem;
   color: #ccc;
   font-weight: 500;
+}
+
+.action-item:has(#ad-read-provider) {
+  min-width: 0;
+  gap: 4px;
+}
+
+#ad-read-provider {
+  width: 100%;
+  color-scheme: dark;
 }
 
 /* Status Indicator (Autoread/Autoreact) */

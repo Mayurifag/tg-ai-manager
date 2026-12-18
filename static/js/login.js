@@ -191,4 +191,13 @@ if (forgetAccount) {
   });
 }
 
-window.addEventListener("load", generateQR);
+const startRelink = document.getElementById("start-relink");
+if (startRelink) {
+  startRelink.addEventListener("click", () => {
+    startRelink.hidden = true;
+    document.getElementById("qr-step").classList.add("active");
+    void generateQR();
+  });
+} else {
+  void generateQR();
+}

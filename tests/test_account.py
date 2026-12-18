@@ -1,16 +1,24 @@
+import asyncio
 import gzip
 import json
 import os
 import re
+import sqlite3
 import unittest
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx2
+from alembic import command
+from alembic.config import Config
 from quart import jsonify
+from telethon import types
 from telethon.crypto import AuthKey
 from telethon.errors import FloodWaitError
 from telethon.sessions import StringSession
@@ -19,7 +27,8 @@ from src.adapters.telegram import TelethonAdapter
 from src.adapters.valkey_repo import ValkeyEventRepository
 from src.application.interactors import CHAT_PAGE_SIZE, ChatInteractor
 from src.config import get_settings
-from src.domain.models import Chat, ChatType, Message, SystemEvent
+from src.domain.models import Chat, ChatType, Message, MessageContext, SystemEvent
+from src.infrastructure.maintenance import job_telegram_recovery
 from src.rules.models import Rule, RuleType
 from src.rules.service import RuleService
 from src.rules.sqlite_repo import SqliteRuleRepository
@@ -95,7 +104,7 @@ class AccountScope(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(get_settings.cache_clear)
         return create_app()
 
-    async def test_failed_qr_replacement_returns_token_only_to_initiating_page(self):
+    async def saved_account_app(self):
         app = self.isolated_app()
         run_migrations(app.root_path)
         session = StringSession()
@@ -103,9 +112,88 @@ class AccountScope(unittest.IsolatedAsyncioTestCase):
         session.auth_key = AuthKey(b"\x01" * 256)
         self.user.session_string = session.save()
         await SqliteUserRepository(get_settings().DB_PATH).create_user(self.user)
-        with patch.object(TelethonAdapter, "connect"):
-            await app.startup()
+        self.enterContext(patch("src.web.account_runtime.AccountRuntime.start_jobs"))
+        await app.startup()
         self.addAsyncCleanup(app.shutdown)
+        return app
+
+    async def disconnect_after_commit(self, app, path, *, headers=None, body=None):
+        loop = asyncio.get_running_loop()
+        committed, release = asyncio.Event(), Event()
+        connect = app.user_repo._connect
+
+        @contextmanager
+        def hold_after_commit():
+            with connect() as db:
+                yield db
+                changed = db.total_changes
+            if changed:
+                loop.call_soon_threadsafe(committed.set)
+                if not release.wait(3):
+                    raise TimeoutError("Test did not release the write")
+
+        async with (
+            asyncio.timeout(3),
+            app.test_client().request(
+                path, method="POST" if body else "GET", headers=headers
+            ) as request,
+        ):
+            with patch.object(app.user_repo, "_connect", hold_after_commit):
+                try:
+                    if body:
+                        await request.send(body)
+                    await request.send_complete()
+                    await committed.wait()
+                    await request.disconnect()
+                    await asyncio.sleep(0)
+                finally:
+                    release.set()
+        self.assertFalse(app.login_lock.locked())
+
+    async def test_disconnect_after_login_commit_still_activates_account(self):
+        app = self.isolated_app()
+        async with app.test_app() as running:
+            await running.test_client().get("/accounts/add")
+            account = app.accounts[app.pending_account_id]
+            adapter = account.tg_adapter
+            adapter._login_attempt_id = "attempt"
+            adapter._qr_status = "authorized"
+            adapter._self_id = 42
+            adapter.self_profile = SimpleNamespace(id=42, username="example")
+            with (
+                patch.object(adapter, "get_session_string", return_value="fixture"),
+                patch.object(account, "start_jobs") as start,
+            ):
+                await self.disconnect_after_commit(
+                    app,
+                    f"/accounts/{account.account_id}/api/auth/qr/status?attempt_id=attempt",
+                )
+            saved = await app.user_repo.get_user(account.account_id)
+            self.assertEqual(saved.telegram_id, 42)
+            self.assertEqual(app.saved_account_labels, {account.account_id: "@example"})
+            self.assertIsNone(app.pending_account_id)
+            self.assertEqual(adapter._source_session_string, saved.session_string)
+            self.assertTrue(adapter._login_finalized)
+            start.assert_called_once()
+
+    async def test_disconnect_after_forget_commit_still_retires_account(self):
+        app = await self.saved_account_app()
+        account = app.accounts[1]
+        adapter = account.tg_adapter
+        await self.disconnect_after_commit(
+            app,
+            "/accounts/1/api/settings/reset",
+            headers=self.headers(adapter.account_token)
+            | {"Content-Type": "application/json"},
+            body=b'{"intent":"forget-saved"}',
+        )
+        self.assertIsNone(await app.user_repo.get_user(1))
+        self.assertNotIn(1, app.accounts)
+        self.assertNotIn(1, app.saved_account_labels)
+        self.assertTrue(adapter._retired)
+
+    async def test_failed_qr_replacement_returns_token_only_to_initiating_page(self):
+        app = await self.saved_account_app()
         async with app.app_context():
             account = app.accounts[1]
             running = app
@@ -128,6 +216,10 @@ class AccountScope(unittest.IsolatedAsyncioTestCase):
             token = failed.headers.get("X-Account-Token")
             self.assertEqual(token, account.tg_adapter.account_token)
             self.assertNotEqual(token, original)
+            self.assertEqual(
+                account.rule_service.chat_repo._source_session_string,
+                self.user.session_string,
+            )
             forget = {"intent": "forget-saved"}
             for path, body in (
                 ("/accounts/1/api/auth/qr/start", {}),
@@ -146,6 +238,44 @@ class AccountScope(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(result.status_code, 200)
             self.assertIsNone(await app.user_repo.get_user(1))
+
+    async def test_expired_relink_restores_saved_session_without_polling(self):
+        app = await self.saved_account_app()
+        account = app.accounts[1]
+        expire = asyncio.Event()
+        qr = SimpleNamespace(url="fixture-qr")
+
+        async def wait():
+            await expire.wait()
+            raise TimeoutError
+
+        qr.wait = wait
+        with (
+            patch("telethon.TelegramClient.connect", new_callable=AsyncMock),
+            patch("telethon.TelegramClient.is_user_authorized", return_value=False),
+            patch("telethon.TelegramClient.qr_login", return_value=qr),
+        ):
+            result = await app.test_client().post(
+                "/accounts/1/api/auth/qr/start",
+                headers=self.headers(account.tg_adapter.account_token),
+                json={},
+            )
+            self.assertEqual(result.status_code, 200)
+            attempt = account.tg_adapter
+            expire.set()
+            async with asyncio.timeout(1):
+                while account.rule_service.chat_repo is attempt:
+                    await asyncio.sleep(0.01)
+            restored = account.tg_adapter
+            self.assertTrue(attempt._retired)
+            self.assertIs(account.chat_interactor.repository, restored)
+            self.assertIs(account.rule_service.chat_repo, restored)
+            self.assertEqual(restored._source_session_string, self.user.session_string)
+            attempt_id = (await result.get_json())["attempt_id"]
+            status = await app.test_client().get(
+                f"/accounts/1/api/auth/qr/status?attempt_id={attempt_id}"
+            )
+            self.assertEqual(await status.get_json(), {"status": "expired"})
 
     async def test_cancel_after_login_preserves_saved_account_and_rules(self):
         app = self.isolated_app()
@@ -211,6 +341,7 @@ class AccountScope(unittest.IsolatedAsyncioTestCase):
         self.adapter.is_connected = lambda: False
         new_adapter = SimpleNamespace(
             _retired=False,
+            _qr_task=None,
             account_token="new-attempt",
             start_qr_login=AsyncMock(return_value="fixture-qr"),
         )
@@ -285,6 +416,8 @@ class AccountScope(unittest.IsolatedAsyncioTestCase):
         html = await page.get_data(as_text=True)
         self.assertEqual(page.status_code, 200)
         self.assertIn("Configured for all accounts", html)
+        self.assertIn("masks ordinary email addresses", html)
+        self.assertIn("Saved ad check results expire after 30 days.", html)
         self.assertIn("global-model", html)
         self.assertNotIn("Edit AI API Key", html)
         self.assertNotIn("Edit AI Model", html)
@@ -316,6 +449,305 @@ class AccountScope(unittest.IsolatedAsyncioTestCase):
             model="global-model",
             prompt="test-prompt",
         )
+
+    async def test_decisions_ad_rule_from_http_to_selective_read(self):
+        app = self.isolated_app()
+        run_migrations(app.root_path)
+        repo = SqliteUserRepository(get_settings().DB_PATH)
+        await repo.create_user(replace(self.user, session_string=None))
+        rules = SqliteRuleRepository(get_settings().DB_PATH, user_id=1)
+        service = self.account.rule_service = RuleService(
+            rules, None, self.adapter, repo
+        )
+        self.adapter.mark_automatic_as_read = AsyncMock(return_value=True)
+        endpoint = "/accounts/1/api/rules/ai_autoread/toggle"
+        body = {"chat_id": -42, "enabled": True, "config": {"provider": "decisions"}}
+        with patch("src.web.routes.settings.rule_names", return_value=("Test", None)):
+
+            async def save():
+                return await self.client.post(
+                    endpoint, headers=self.headers("current"), json=body
+                )
+
+            self.assertEqual((await save()).status_code, 400)
+            service.openai_api_key = "fixture"
+            self.assertEqual((await save()).status_code, 200)
+
+        message = Message(
+            7,
+            "rendered HTML",
+            datetime.now(timezone.utc),
+            "sender",
+            False,
+            raw_text="Coupon: email deals+today@example.org for 20% off",
+        )
+        event = SystemEvent("message", "", "Test", chat_id=-42, message_model=message)
+        transport = httpx2.AsyncClient
+        calls = []
+
+        def respond(request):
+            payload = json.loads(request.content)
+            calls.append(payload["input"])
+            self.assertEqual(str(request.url), "https://api.openai.com/v1/decisions")
+            self.assertEqual(request.headers["Authorization"], "Bearer fixture")
+            self.assertEqual(payload["model"], "gpt-6-luna")
+            self.assertEqual(payload["questions"][0]["type"], "predicate")
+            alias = payload["input"].split()[2]
+            self.assertEqual(payload["questions"][0]["instructions"], f"Check {alias}")
+            return httpx2.Response(status, json={"answers": [answer]})
+
+        with (
+            patch(
+                "src.ai.decisions.httpx2.AsyncClient",
+                side_effect=lambda **kw: transport(
+                    transport=httpx2.MockTransport(respond), **kw
+                ),
+            ),
+            patch(
+                "src.ai.decisions.prompt", return_value="Check deals+today@example.org"
+            ),
+        ):
+            for status, answer, expected in (
+                (
+                    200,
+                    {"type": "predicate", "name": "is_ad", "probability": 0.899},
+                    False,
+                ),
+                (
+                    200,
+                    {"type": "predicate", "name": "is_ad", "probability": True},
+                    False,
+                ),
+                (200, {"type": "predicate", "name": "other", "probability": 1}, False),
+                (200, {"type": "refusal", "name": "is_ad"}, False),
+                (429, {}, False),
+                (
+                    200,
+                    {"type": "predicate", "name": "is_ad", "probability": 0.90},
+                    True,
+                ),
+            ):
+                with self.subTest(status=status, answer=answer):
+                    await service.handle_new_message_event(event)
+                    self.assertEqual(
+                        self.adapter.mark_automatic_as_read.await_count, int(expected)
+                    )
+            self.assertTrue(
+                self.adapter.mark_automatic_as_read.await_args.kwargs["selective"]
+            )
+            self.assertEqual(
+                self.adapter.mark_automatic_as_read.await_args.kwargs[
+                    "classified_text"
+                ],
+                message.raw_text,
+            )
+            self.assertEqual(len(calls), 6)
+            for text in calls:
+                self.assertRegex(
+                    text, r"^Coupon: email [0-9a-f]+@example\.invalid for 20% off$"
+                )
+            self.assertEqual(len(set(calls)), 6)
+            body = {"chat_id": -42, "enabled": False}
+            self.assertEqual((await save()).status_code, 200)
+            await service.handle_new_message_event(event)
+            self.assertEqual(len(calls), 6)
+
+    async def test_manual_ad_check_rechecks_same_second_edits_and_expired_results(self):
+        run_migrations(self.isolated_app().root_path)
+        db = get_settings().DB_PATH
+        users = self.app.user_repo = SqliteUserRepository(db)
+        await users.create_user(replace(self.user, debug_mode=True))
+        self.account.rule_service = RuleService(
+            SqliteRuleRepository(db, user_id=1),
+            None,
+            self.adapter,
+            users,
+            openai_api_key="fixture",
+        )
+        stamp = datetime.now(timezone.utc).replace(microsecond=0)
+        offer = Message(7, "Sale today", stamp, "Sender", False, edit_date=stamp)
+        update = replace(offer, text="Meeting today")
+        self.adapter.get_message_context = AsyncMock()
+
+        async def check(message, label):
+            self.adapter.get_message_context.return_value = MessageContext(
+                message, None, True
+            )
+            result = await self.client.post(
+                "/accounts/1/api/debug/decisions",
+                headers=self.headers("current"),
+                json={"chat_id": 42, "msg_id": 7},
+            )
+            self.assertEqual(result.status_code, 200)
+            self.assertEqual((await result.get_json())["label"], label)
+
+        with patch("src.rules.service.ad_probability", side_effect=[0.99, 0.01, 0.92]):
+            await check(offer, "Ad · 99%")
+            await check(update, "Below cutoff · 1%")
+            await check(update, "Below cutoff · 1%")
+            with closing(sqlite3.connect(db)) as conn, conn:
+                conn.execute(
+                    "UPDATE ad_checks SET checked_at = unixepoch('now', '-30 days')"
+                )
+            await check(update, "Ad · 92%")
+
+    async def test_manual_check_rejects_unseen_edits_before_provider_call(self):
+        run_migrations(self.isolated_app().root_path)
+        db = get_settings().DB_PATH
+        users = self.app.user_repo = SqliteUserRepository(db)
+        await users.create_user(replace(self.user, debug_mode=True))
+        self.account.rule_service = RuleService(
+            SqliteRuleRepository(db, user_id=1),
+            None,
+            self.adapter,
+            users,
+            openai_api_key="fixture",
+        )
+        stamp = datetime.now(timezone.utc).replace(microsecond=0)
+        shown = Message(7, "Sale", stamp, "Sender", False, edit_date=stamp)
+        latest = replace(shown, text="Private update")
+        self.adapter.get_message_context = AsyncMock(
+            return_value=MessageContext(latest, None, True)
+        )
+
+        async def check(revision):
+            return await self.client.post(
+                "/accounts/1/api/debug/decisions",
+                headers=self.headers("current"),
+                json={"chat_id": 42, "msg_id": 7, "revision": revision},
+            )
+
+        with patch("src.rules.service.ad_probability", return_value=0.01) as provider:
+            for revision in [None, "", 42]:
+                self.assertEqual((await check(revision)).status_code, 400)
+            original = replace(shown, text="Offer", edit_date=None)
+            for revision in [original.classification_hash, shown.classification_hash]:
+                result = await check(revision)
+                self.assertEqual(result.status_code, 400)
+                self.assertIn("changed", (await result.get_json())["error"])
+            provider.assert_not_called()
+            result = await check(latest.classification_hash)
+            self.assertEqual(result.status_code, 200)
+            provider.assert_awaited_once()
+
+    async def test_manual_ad_check_can_retry_a_temporary_failure(self):
+        run_migrations(self.isolated_app().root_path)
+        db = get_settings().DB_PATH
+        users = self.app.user_repo = SqliteUserRepository(db)
+        await users.create_user(replace(self.user, debug_mode=True))
+        self.account.rule_service = RuleService(
+            SqliteRuleRepository(db, user_id=1),
+            None,
+            self.adapter,
+            users,
+            openai_api_key="fixture",
+        )
+        message = Message(7, "An offer", datetime.now(timezone.utc), "Sender", False)
+        self.adapter.get_message_context = AsyncMock(
+            return_value=MessageContext(message, None, True)
+        )
+        with patch(
+            "src.rules.service.ad_probability", side_effect=[TimeoutError(), 0.9]
+        ) as classify:
+            for label, retryable in (
+                ("Check timed out", True),
+                ("Ad · 90%", False),
+                ("Ad · 90%", False),
+            ):
+                response = await self.client.post(
+                    "/accounts/1/api/debug/decisions",
+                    headers=self.headers("current"),
+                    json={"chat_id": 42, "msg_id": 7},
+                )
+                self.assertEqual(response.status_code, 200)
+                result = await response.get_json()
+                self.assertEqual(
+                    (result["label"], result["retryable"]), (label, retryable)
+                )
+            self.assertEqual(classify.await_count, 2)
+
+    async def test_manual_check_shares_only_the_matching_automatic_verdict(self):
+        run_migrations(self.isolated_app().root_path)
+        path = get_settings().DB_PATH
+        users = self.app.user_repo = SqliteUserRepository(path)
+        await users.create_user(replace(self.user, debug_mode=True))
+        rules = SqliteRuleRepository(path, user_id=1)
+        service = self.account.rule_service = RuleService(
+            rules, None, self.adapter, users, openai_api_key="fixture"
+        )
+        self.adapter.mark_automatic_as_read = AsyncMock(return_value=True)
+        stamp = datetime.now(timezone.utc).replace(microsecond=0)
+        for index, scenario in enumerate(("match", "edited", "disabled"), 1):
+            with self.subTest(scenario=scenario):
+                await service.set_rule(
+                    42, None, RuleType.AI_AUTOREAD, True, {"provider": "decisions"}
+                )
+                msg = Message(index, "Sale", stamp, "Sender", False, edit_date=stamp)
+                latest = replace(msg, text="Offer") if scenario == "edited" else msg
+                self.adapter.get_message_context = AsyncMock(
+                    return_value=MessageContext(latest, None, True)
+                )
+                started, release = asyncio.Event(), asyncio.Event()
+
+                async def classify(key, text):
+                    started.set()
+                    await release.wait()
+                    return 0.99
+
+                snapshots = 0
+                validated = asyncio.Event()
+                read = rules.get_snapshot
+
+                async def snapshot(*args):
+                    nonlocal snapshots
+                    result = await read(*args)
+                    snapshots += 1
+                    if snapshots == 2:
+                        validated.set()
+                    return result
+
+                self.adapter.mark_automatic_as_read.reset_mock()
+                with (
+                    patch("src.rules.service.AI_MAX_CONCURRENT", 1),
+                    patch(
+                        "src.rules.service.ad_probability", side_effect=classify
+                    ) as ai,
+                    patch.object(rules, "get_snapshot", snapshot),
+                ):
+                    async with asyncio.timeout(3), asyncio.TaskGroup() as group:
+                        manual = group.create_task(
+                            self.client.post(
+                                "/accounts/1/api/debug/decisions",
+                                headers=self.headers("current"),
+                                json={"chat_id": 42, "msg_id": index},
+                            )
+                        )
+                        await started.wait()
+                        self.adapter.mark_automatic_as_read.assert_not_awaited()
+                        group.create_task(
+                            service.handle_new_message_event(
+                                SystemEvent(
+                                    "message", "", "Chat", chat_id=42, message_model=msg
+                                )
+                            )
+                        )
+                        await validated.wait()
+                        if scenario == "disabled":
+                            await service.set_rule(
+                                42, None, RuleType.AI_AUTOREAD, False
+                            )
+                        release.set()
+                self.assertEqual(manual.result().status_code, 200)
+                ai.assert_awaited_once_with("fixture", latest.text)
+                queued = self.adapter.mark_automatic_as_read
+                if scenario == "match":
+                    queued.assert_awaited_once()
+                    call = queued.await_args
+                    self.assertTrue(call.kwargs["selective"])
+                    self.assertEqual(call.kwargs["classified_text"], msg.text)
+                    self.assertTrue(await call.args[3]())
+                else:
+                    queued.assert_not_awaited()
 
     async def test_asset_version_updates_without_recompiling_template(self):
         with patch("src.web.os.path.getmtime", return_value=100) as mtime:
@@ -350,6 +782,177 @@ class AccountScope(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(compressed.headers["ETag"], plain.headers["ETag"])
         self.assertEqual(plain.cache_control.max_age, 0)
         self.assertFalse(plain.cache_control.immutable)
+
+    def test_interrupted_upgrade_rolls_back_schema_and_data_before_retry(self):
+        root = self.isolated_app().root_path
+        config = Config(str(Path(root) / "alembic.ini"))
+        config.set_main_option("script_location", str(Path(root) / "migrations"))
+        config.attributes["configure_logging"] = False
+        command.upgrade(config, "019_ad_check_text_hash")
+        path = get_settings().DB_PATH
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("INSERT INTO users (id) VALUES (1)")
+            db.execute(
+                """INSERT INTO ad_checks (user_id, chat_id, message_id, provider, outcome)
+                   VALUES (1, 42, 7, 'decisions', 'ad')"""
+            )
+            db.execute(
+                """CREATE TRIGGER interrupt_upgrade BEFORE UPDATE ON alembic_version
+                   WHEN NEW.version_num = '020_ad_check_retention'
+                   BEGIN SELECT RAISE(ABORT, 'interrupted'); END"""
+            )
+            schema = db.execute("PRAGMA table_info(ad_checks)").fetchall()
+            rows = db.execute("SELECT * FROM ad_checks").fetchall()
+
+        with self.assertRaises(SystemExit):
+            run_migrations(root)
+        with closing(sqlite3.connect(path)) as db, db:
+            self.assertEqual(
+                db.execute("SELECT version_num FROM alembic_version").fetchone(),
+                ("019_ad_check_text_hash",),
+            )
+            self.assertEqual(
+                db.execute("PRAGMA table_info(ad_checks)").fetchall(), schema
+            )
+            self.assertEqual(db.execute("SELECT * FROM ad_checks").fetchall(), rows)
+            db.execute("DROP TRIGGER interrupt_upgrade")
+
+        run_migrations(root)
+        with closing(sqlite3.connect(path)) as db:
+            self.assertEqual(
+                db.execute(
+                    "SELECT message_id, outcome, checked_at > 0 FROM ad_checks"
+                ).fetchall(),
+                [(7, "ad", 1)],
+            )
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+    async def test_rule_upgrade_preserves_existing_scopes_and_id_high_water_mark(self):
+        root = self.isolated_app().root_path
+        config = Config(str(Path(root) / "alembic.ini"))
+        config.set_main_option("script_location", str(Path(root) / "migrations"))
+        config.attributes["configure_logging"] = False
+        command.upgrade(config, "020_ad_check_retention")
+        path = get_settings().DB_PATH
+        users = SqliteUserRepository(path)
+        await users.create_user(self.user)
+        await users.create_user(User(id=2, telegram_id=43))
+        stamp = "2026-12-10T12:00:00"
+        rows = [
+            (3, 1, "autoread", -7, None, stamp, stamp, None, "Forum", None, stamp),
+            (
+                28,
+                1,
+                "autoreact",
+                -7,
+                9,
+                stamp,
+                stamp,
+                '{"emoji":"👍","target_users":[42]}',
+                "Forum",
+                "News",
+                None,
+            ),
+            (101, 2, "autoread", -7, None, stamp, stamp, "{}", "Forum", None, None),
+        ]
+
+        def indexes(db):
+            return {
+                " ".join(sql.split())
+                for (sql,) in db.execute(
+                    "SELECT sql FROM sqlite_schema WHERE type='index' AND tbl_name='rules'"
+                )
+            }
+
+        with closing(sqlite3.connect(path)) as db, db:
+            db.executemany("INSERT INTO rules VALUES (?,?,?,?,?,?,?,?,?,?,?)", rows)
+            columns = db.execute("PRAGMA table_info(rules)").fetchall()
+            original_indexes = indexes(db)
+            references = db.execute("PRAGMA foreign_key_list(rules)").fetchall()
+
+        run_migrations(root)
+        with closing(sqlite3.connect(path)) as db, db:
+            self.assertEqual(
+                db.execute("SELECT * FROM rules ORDER BY id").fetchall(), rows
+            )
+            self.assertEqual(db.execute("PRAGMA table_info(rules)").fetchall(), columns)
+            self.assertEqual(indexes(db), original_indexes)
+            self.assertEqual(
+                db.execute("PRAGMA foreign_key_list(rules)").fetchall(), references
+            )
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute("UPDATE rules SET user_id = 1 WHERE id = 101")
+
+        await users.delete_user(2)
+        self.assertEqual(await SqliteRuleRepository(path, user_id=2).get_all(), [])
+        rules = SqliteRuleRepository(path, user_id=1)
+        created = await rules.set_scope(-8, None, RuleType.AUTOREAD, True)
+        self.assertGreater(created.id, 101)
+
+    async def test_stale_rule_delete_cannot_remove_a_new_or_imported_rule(self):
+        run_migrations(self.isolated_app().root_path)
+        db = get_settings().DB_PATH
+        users = self.app.user_repo = SqliteUserRepository(db)
+        await users.create_user(self.user)
+        self.account.rule_service = RuleService(
+            SqliteRuleRepository(db, user_id=1), None, self.adapter, users
+        )
+        self.adapter._self_id = self.user.telegram_id
+        self.adapter.get_chat = AsyncMock(return_value=None)
+        headers = self.headers("current")
+        base = "/accounts/1/api/rules"
+
+        async def create(chat_id):
+            response = await self.client.post(
+                f"{base}/autoread/toggle",
+                headers=headers,
+                json={"chat_id": chat_id, "enabled": True},
+            )
+            self.assertEqual(response.status_code, 200)
+
+        async def delete(rule_id):
+            response = await self.client.delete(f"{base}/{rule_id}", headers=headers)
+            self.assertEqual(response.status_code, 200)
+
+        async def listed():
+            return await (await self.client.get(base)).get_json()
+
+        await create(-7)
+        first = (await listed())["-7"]["chat_rules"][0]["id"]
+        await delete(first)
+        self.assertEqual(await listed(), {})
+        await create(-8)
+        second = (await listed())["-8"]["chat_rules"][0]["id"]
+        await delete(first)
+        with self.subTest(flow="recreate"):
+            self.assertIn("-8", await listed())
+
+        export = {
+            "account_id": self.user.telegram_id,
+            "rules": [{"chat_id": -9, "rule_type": "autoread"}],
+        }
+        transport = httpx2.MockTransport(
+            lambda _: httpx2.Response(
+                200, stream=httpx2.ByteStream(json.dumps(export).encode())
+            )
+        )
+        with (
+            patch.object(get_settings(), "RULES_SYNC_URL", "http://localhost/export"),
+            patch(
+                "src.rules.sync.httpx2.AsyncClient",
+                return_value=httpx2.AsyncClient(transport=transport),
+            ),
+        ):
+            response = await self.client.post(
+                f"{base}/import", headers=headers, json={"replace": True}
+            )
+        self.assertEqual(response.status_code, 200, await response.get_data())
+        imported = await listed()
+        self.assertEqual(set(imported), {"-9"})
+        await delete(second)
+        with self.subTest(flow="import"):
+            self.assertEqual(await listed(), imported)
 
     async def test_rule_import_requires_explicit_confirmation(self):
         with patch("src.web.routes.settings.import_rules_from_remote") as importer:
@@ -497,7 +1100,8 @@ class AccountScope(unittest.IsolatedAsyncioTestCase):
 
         self.adapter.is_connected = lambda: False
         page = await self.client.get("/accounts/1/")
-        self.assertEqual(page.location, "/accounts/1/login")
+        self.assertEqual(page.status_code, 503)
+        self.assertIn('id="account-reconnecting"', await page.get_data(as_text=True))
         page = await self.client.get("/")
         self.assertEqual(page.location, "/accounts/all")
 
@@ -749,6 +1353,149 @@ class AccountScope(unittest.IsolatedAsyncioTestCase):
             ["42", "image/jpeg", "c2Vjb25kLWF2YXRhcg=="],
         )
 
+    async def test_queued_read_survives_unrelated_changes_but_not_rule_removal(self):
+        run_migrations(self.isolated_app().root_path)
+        path = get_settings().DB_PATH
+        users = self.app.user_repo = SqliteUserRepository(path)
+        await users.create_user(self.user)
+        rules = SqliteRuleRepository(path, user_id=1)
+        await rules.set_scope(-7, None, RuleType.AUTOREAD, True)
+        self.adapter.mark_automatic_as_read = AsyncMock(return_value=True)
+        service = RuleService(rules, None, self.adapter, users)
+        message = Message(8, "News", datetime.now(timezone.utc), "Sender", False)
+        await service.handle_new_message_event(
+            SystemEvent("message", "News", "Group", chat_id=-7, message_model=message)
+        )
+        validate = self.adapter.mark_automatic_as_read.await_args.args[3]
+        await rules.observe_dialogs(42, {-7: "Group"})
+        self.assertTrue(await validate())
+        response = await self.client.patch(
+            "/accounts/1/api/settings",
+            headers=self.headers("current"),
+            json={"auto_install_video_packs": False},
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(await validate())
+        await rules.set_scope(-7, None, RuleType.AUTOREAD, False)
+        self.assertFalse(await validate())
+
+    async def test_failed_dialog_discovery_recovers_without_opening_the_ui(self):
+        app = await self.saved_account_app()
+        account = app.accounts[1]
+        adapter = account.tg_adapter
+        service = account.rule_service
+        await service.set_rule(7, None, RuleType.AUTOREAD, True)
+        adapter.is_connected = lambda: True
+        adapter._self_id = 42
+        user = types.User(7, first_name="Peer", access_hash=123)
+        dialog = SimpleNamespace(
+            id=7,
+            name="Peer",
+            is_user=True,
+            entity=user,
+            pinned=False,
+            message=None,
+            peer=types.PeerUser(7),
+            unread_count=1,
+            top_message=19,
+            read_inbox_max_id=18,
+        )
+        client = AsyncMock(
+            return_value=SimpleNamespace(dialogs=[dialog], chats=[], users=[user])
+        )
+        client.is_connected = lambda: False
+        client.get_dialogs.side_effect = [ConnectionError(), [dialog]]
+        adapter.client = client
+
+        async def resolve(peer):
+            if client.get_dialogs.await_count < 2:
+                raise ValueError("Peer not cached")
+            return types.InputPeerUser(peer.user_id, user.access_hash)
+
+        async def queue_read(chat_id, topic_id, max_id, validate, _, **kwargs):
+            self.assertTrue(await validate())
+            account.shutdown_event.set()
+            return True
+
+        client.get_input_entity.side_effect = resolve
+        adapter.mark_automatic_as_read = AsyncMock(side_effect=queue_read)
+        with patch("src.infrastructure.maintenance.TELEGRAM_RECOVERY_INTERVAL", 0):
+            async with asyncio.timeout(3):
+                await job_telegram_recovery(
+                    service,
+                    app.user_repo,
+                    account.shutdown_event,
+                    1,
+                    account.schedule_startup_scan,
+                )
+        self.assertEqual(adapter.client.get_dialogs.await_count, 2)
+        self.assertEqual(
+            adapter.mark_automatic_as_read.await_args.args[:3], (7, None, 19)
+        )
+
+    async def test_disconnect_during_reconciliation_does_not_stop_recovery(self):
+        shutdown = asyncio.Event()
+        adapter = self.adapter
+        adapter._source_session_string = self.user.session_string
+        adapter.connected = True
+        adapter.is_connected = lambda: adapter.connected
+
+        async def reconnect(*, is_current):
+            self.assertTrue(is_current())
+            adapter.connected = True
+
+        async def reconcile(current):
+            if service.reconcile_autoread.await_count == 1:
+                current.connected = False
+                reply = asyncio.get_running_loop().create_future()
+                reply.cancel()
+                await reply
+            shutdown.set()
+
+        adapter.connect = AsyncMock(side_effect=reconnect)
+        service = SimpleNamespace(
+            chat_repo=adapter, reconcile_autoread=AsyncMock(side_effect=reconcile)
+        )
+        with patch("src.infrastructure.maintenance.TELEGRAM_RECOVERY_INTERVAL", 0):
+            async with asyncio.timeout(2):
+                await job_telegram_recovery(
+                    service, self.app.user_repo, shutdown, 1, MagicMock()
+                )
+        adapter.connect.assert_awaited_once()
+        self.assertEqual(service.reconcile_autoread.await_count, 2)
+
+    async def test_reconnect_discards_history_cached_before_the_gap(self):
+        adapter = TelethonAdapter(None, 1, "fixture")
+        self.addAsyncCleanup(adapter.disconnect)
+        interactor = ChatInteractor(adapter, None)
+        adapter.event_sink = interactor.handle_event
+        connected = False
+
+        async def connect():
+            nonlocal connected
+            connected = True
+
+        adapter.client.is_connected = lambda: connected
+        adapter.client.connect = connect
+        adapter.client.disconnect = AsyncMock()
+        adapter.client.get_me = AsyncMock(return_value=SimpleNamespace(id=42))
+        adapter.get_messages = AsyncMock(return_value=[])
+        await adapter.connect()
+        await interactor.get_chat_messages(7)
+        revision = interactor.transcript_revision(7, None)
+        connected = False
+        message = Message(8, "News", datetime.now(timezone.utc), "Sender", False)
+        adapter.get_messages.return_value = [message]
+        await adapter.connect()
+        self.assertNotEqual(interactor.transcript_revision(7, None), revision)
+        self.assertEqual(await interactor.get_chat_messages(7), [message])
+
+        revision = interactor.transcript_revision(7, None)
+        adapter.get_messages.return_value = []
+        await adapter.client._sender._auto_reconnect_callback()
+        self.assertEqual(await interactor.get_chat_messages(7), [])
+        self.assertNotEqual(interactor.transcript_revision(7, None), revision)
+
     async def test_secondary_account_reconciles_its_autoread_rules(self):
         adapter = SimpleNamespace(
             _retired=False,
@@ -816,3 +1563,19 @@ class AccountScope(unittest.IsolatedAsyncioTestCase):
             [call.args for call in adapter.get_unread_topics.await_args_list],
             [(-7, [3]), (-7, [3])],
         )
+        manual = RuleService(rules, None, adapter, users, manual_only=True)
+        reads.clear()
+        scans.clear()
+        await manual.run_startup_scan(adapter)
+        await manual.reconcile_autoread(adapter)
+        await manual.handle_new_message_event(
+            SystemEvent(
+                "message",
+                "Joined",
+                "One unread",
+                chat_id=-8,
+                message_model=service_message,
+                scope_known=True,
+            )
+        )
+        self.assertEqual((scans, reads), ([], []))

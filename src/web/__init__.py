@@ -1,13 +1,9 @@
 import asyncio
 import json
 import os
-import sys
 from pathlib import Path
 from contextlib import AsyncExitStack
 
-# Alembic Imports
-from alembic import command
-from alembic.config import Config as AlembicConfig
 from jinja2 import pass_context, select_autoescape
 from src.web.types import TypedQuart
 
@@ -27,6 +23,7 @@ from src.infrastructure.tasks import (
     raise_if_task_stopped,
     run_with_task_deadline,
 )
+from src.migrate import PROJECT_ROOT, run_migrations
 from src.users.sqlite_repo import SqliteUserRepository
 from src.web.account_runtime import AccountRuntime
 from src.web.routes import register_routes
@@ -37,35 +34,13 @@ logger = get_logger(__name__)
 TEMPLATE_EVENT_HISTORY_TIMEOUT = 2.0
 
 
-def run_migrations(root_path: str):
-    """Executes Alembic migrations programmatically."""
-    try:
-        logger.info("running_migrations")
-        alembic_ini_path = os.path.join(root_path, "alembic.ini")
-        alembic_cfg = AlembicConfig(alembic_ini_path)
-        # The application already owns logging; Alembic must not disable its
-        # loggers or replace the server's existing handlers.
-        alembic_cfg.attributes["configure_logging"] = False
-
-        script_location = os.path.join(root_path, "migrations")
-        alembic_cfg.set_main_option("script_location", script_location)
-
-        command.upgrade(alembic_cfg, "head")
-        logger.info("migrations_completed")
-    except Exception as e:
-        logger.error("migrations_failed", category=type(e).__name__)
-        sys.exit(1)
-
-
-def create_app() -> TypedQuart:
+def create_app(*, migrate: bool = True) -> TypedQuart:
     # Configure structured logging
     configure_logging()
 
-    # Set the project root explicitly
-    root_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../"))
-
-    app = TypedQuart(__name__, root_path=root_path, template_folder="src/templates")
-    manifest = Path(root_path, "static-assets.sha256")
+    app = TypedQuart(__name__, root_path=PROJECT_ROOT, template_folder="src/templates")
+    app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 0
+    manifest = Path(PROJECT_ROOT, "static-assets.sha256")
     app.asset_versions = {}
     if manifest.is_file():
         for line in manifest.read_text().splitlines():
@@ -117,16 +92,20 @@ def create_app() -> TypedQuart:
                 raise RuntimeError("Application is shutting down")
 
         ensure_startup_active()
-        # 1. Run Database Migrations
-        run_migrations(root_path)
+        if migrate:
+            run_migrations(PROJECT_ROOT)
 
         settings = get_settings()
+        app.config["MANUAL_ONLY"] = settings.MANUAL_ONLY
+        if settings.MANUAL_ONLY:
+            app.jinja_env.auto_reload = True
         async with AsyncExitStack() as cleanup:
             try:
                 app.user_repo = SqliteUserRepository(db_path=settings.DB_PATH)
-                app.brief_store = BriefStore(db_path=settings.DB_PATH)
+                app.brief_store = BriefStore(
+                    settings.DB_PATH, api_hash=settings.TG_API_HASH
+                )
                 labels = dict(await app.user_repo.list_accounts())
-                accounts = []
                 for account_id in labels:
                     user = await app.user_repo.get_user(account_id)
                     ensure_startup_active()
@@ -134,20 +113,8 @@ def create_app() -> TypedQuart:
                         raise AccountChanged()
                     account = AccountRuntime(app, account_id, user)
                     app.accounts[account_id] = account
-                    accounts.append((account, user))
                     cleanup.push_async_callback(account.close)
                 app.saved_account_labels = labels
-
-                async def connect_accounts():
-                    async with asyncio.TaskGroup() as group:
-                        for account, user in accounts:
-                            group.create_task(account.connect_saved(user))
-
-                await run_with_task_deadline(
-                    connect_accounts,
-                    None,
-                    name="startup_telegram_connect",
-                )
                 ensure_startup_active()
                 for account in app.accounts.values():
                     account.start_jobs()
@@ -233,11 +200,15 @@ def create_app() -> TypedQuart:
             if login_check is not None:
                 login_check()
             if adapter is not None:
+                if account is None:
+                    raise AccountChanged()
                 account.chat_interactor._ensure_repository_current(adapter)
                 if account.tg_adapter is not adapter:
                     raise AccountChanged()
 
         async def load_debug_events():
+            if account is None:
+                return []
             deadline = (
                 asyncio.get_running_loop().time() + TEMPLATE_EVENT_HISTORY_TIMEOUT
             )

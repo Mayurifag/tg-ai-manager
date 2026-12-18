@@ -44,6 +44,17 @@ img.custom-emoji {
   min-height: 100vh;
 }
 
+#live-connection-status {
+  margin: 0;
+  padding: 8px 12px;
+  background: var(--surface-raised);
+  color: var(--text-primary);
+}
+
+#live-connection-status:empty {
+  display: none;
+}
+
 /* --- SIDEBARS --- */
 .sidebar {
   background-color: #1a1a1c;

@@ -7,32 +7,33 @@ from typing import Any, Dict, Optional, Tuple
 from weakref import WeakValueDictionary
 
 import regex
-from telethon.errors import FloodWaitError
+from telethon.errors import FloodPremiumWaitError, FloodWaitError
 
 from src.adapters.telegram.client import TelethonAdapter
 from src.adapters.valkey_repo import ValkeyActionRepository
 from src.ai.gemini import GeminiClassifier
+from src.ai.decisions import AD_PROBABILITY_THRESHOLD, ad_probability
 from src.domain.errors import AccountChanged
-from src.domain.models import ActionLog, Chat, ChatType, Message, SystemEvent
+from src.domain.models import ActionLog, AdCheck, Chat, ChatType, Message, SystemEvent
 from src.infrastructure.action_logging import record_action
 from src.infrastructure.logging import get_logger
 from src.infrastructure.tasks import (
     raise_if_task_stopped,
     run_with_task_deadline,
 )
+from src.requests import BadRequest
 from src.rules.models import (
     ReactDecision,
     ReadDecision,
     Rule,
     RuleType,
 )
-from src.rules.sqlite_repo import SqliteRuleRepository
+from src.rules.sqlite_repo import RuleSnapshot, SqliteRuleRepository
 from src.users.models import User
 from src.users.sqlite_repo import SqliteUserRepository
 
 logger = get_logger(__name__)
 
-AIClassifierFactory = Callable[[User], GeminiClassifier]
 AI_MAX_INPUT_CHARACTERS = 8000
 AI_MAX_CONCURRENT = 4
 AI_TIMEOUT_SECONDS = 10
@@ -47,6 +48,13 @@ class _AIPolicyEpoch:
     changes: int = 0
 
 
+@dataclass
+class _DecisionsCheck:
+    message: Message
+    verdict: asyncio.Future[AdCheck | None]
+    automatic_claimed: bool
+
+
 class RuleService:
     def __init__(
         self,
@@ -54,24 +62,27 @@ class RuleService:
         action_repo: ValkeyActionRepository,
         chat_repo: TelethonAdapter,
         user_repo: SqliteUserRepository,
-        ai_classifier_factory: Optional[AIClassifierFactory] = None,
         *,
+        manual_only: bool = False,
         gemini_api_key: Optional[str] = None,
         gemini_model: Optional[str] = None,
+        openai_api_key: Optional[str] = None,
+        on_ad_check: Callable[[SystemEvent, AdCheck], None] | None = None,
     ):
         self.rule_repo = rule_repo
+        self.manual_only = manual_only
         self.action_repo = action_repo
         self.chat_repo = chat_repo
         self.user_repo = user_repo
         self.gemini_api_key = gemini_api_key
         self.gemini_model = gemini_model
-        self._ai_classifier_factory = (
-            ai_classifier_factory or self._create_ai_classifier
-        )
+        self.openai_api_key = openai_api_key
+        self.on_ad_check = on_ad_check
         self._ai_classifier: Optional[GeminiClassifier] = None
         self._ai_classifier_key: Optional[Tuple[str, str, Optional[str]]] = None
         self._retired_ai_classifiers: list[GeminiClassifier] = []
         self._ai_active = 0
+        self._decisions_in_flight: dict[tuple[int, int, int], _DecisionsCheck] = {}
         self._ai_policy_global = _AIPolicyEpoch()
         self._ai_policy_chats: WeakValueDictionary[int, _AIPolicyEpoch] = (
             WeakValueDictionary()
@@ -149,14 +160,10 @@ class RuleService:
 
         async def close_classifier(index: int, classifier: GeminiClassifier) -> None:
             started[index] = True
-            close = getattr(classifier, "close", None)
-            if close:
-                try:
-                    await close()
-                except Exception as exc:
-                    logger.warning(
-                        "ai_client_close_failed", category=type(exc).__name__
-                    )
+            try:
+                await classifier.close()
+            except Exception as exc:
+                logger.warning("ai_client_close_failed", category=type(exc).__name__)
 
         if not retired:
             return
@@ -196,50 +203,14 @@ class RuleService:
             self._ai_classifier_key = key
         return self._ai_classifier
 
-    async def get_rule(
-        self, chat_id: int, topic_id: Optional[int], rule_type: RuleType
-    ) -> Optional[Rule]:
-        rules = await self.rule_repo.get_by_chat_and_topic(chat_id, topic_id)
-        return self._effective_rule(rules, topic_id, rule_type)
-
-    async def get_effective_rules(
-        self, chat_id: int, topic_id: Optional[int]
-    ) -> dict[RuleType, Rule]:
-        rules = await self.rule_repo.get_by_chat_and_topic(chat_id, topic_id)
-        return {
-            kind: rule
-            for kind in RuleType
-            if (rule := self._effective_rule(rules, topic_id, kind)) is not None
-        }
-
-    @staticmethod
-    def _effective_rule(
-        rules: list[Rule], topic_id: Optional[int], rule_type: RuleType
-    ) -> Optional[Rule]:
-        # Priority: Specific Topic > Global
-        if topic_id is not None:
-            specific = next(
-                (
-                    r
-                    for r in rules
-                    if r.topic_id == topic_id and r.rule_type == rule_type
-                ),
-                None,
-            )
-            if specific:
-                return specific
-
-        global_rule = next(
-            (r for r in rules if r.topic_id is None and r.rule_type == rule_type), None
-        )
-        return global_rule
-
-    async def _match_global_autoread(self, user: User, message: Message) -> str:
+    async def _match_global_autoread(
+        self, user: User, message: Message
+    ) -> ReadDecision | None:
         if user.autoread_service_messages and message.is_service:
-            return "global_service_msg"
+            return ReadDecision(True, "global_service_msg")
 
         if user.autoread_polls and message.is_poll:
-            return "global_poll"
+            return ReadDecision(True, "global_poll")
 
         if user.autoread_bots:
             bots_input = [b.strip() for b in user.autoread_bots.split(",") if b.strip()]
@@ -247,9 +218,9 @@ class RuleService:
 
             sender_username = (message.sender_username or "").lower()
             if sender_username and sender_username in target_usernames:
-                return f"global_bot_{sender_username}"
+                return ReadDecision(True, f"global_bot_{sender_username}")
 
-        raw_text = message.raw_text if message.raw_text is not None else message.text
+        raw_text = message.classification_text
         if user.autoread_regex and raw_text and len(raw_text) <= 16000:
             try:
                 async with self._regex_slots:
@@ -261,14 +232,18 @@ class RuleService:
                         timeout=0.05,
                     )
                 if matched:
-                    return "global_regex"
-            except regex.error, TimeoutError:
+                    return ReadDecision(
+                        True, "global_regex", None if message.is_service else raw_text
+                    )
+            except regex.error, ValueError, RecursionError, TimeoutError:
                 logger.warning("autoread_regex_failed_or_timed_out")
 
-        return ""
+        return None
 
     async def handle_new_message_event(self, event: SystemEvent):
         raise_if_task_stopped()
+        if self.manual_only:
+            return
         # Strict type guard: we can only process events with a valid chat_id
         if not event.chat_id or not event.scope_known:
             return
@@ -308,7 +283,7 @@ class RuleService:
                 event.chat_id,
                 event.topic_id,
                 msg.id,
-                reason=decision.reason,
+                decision=decision,
                 chat_name=event.chat_name,
                 topic_name=event.topic_name,
                 link=event.link,
@@ -335,21 +310,16 @@ class RuleService:
         self,
         event: SystemEvent,
         msg: Message,
-        snapshot: tuple[Optional[User], list[Rule]],
+        snapshot: RuleSnapshot,
         *,
-        evaluate_ai: bool = True,
-        ai_policy_current: Optional[Callable[[], bool]] = None,
+        ai_policy_current: Callable[[], bool] | None,
     ) -> ReadDecision:
         raise_if_task_stopped()
         user, rules = snapshot
         generation, adapter = self._account_generation, self.chat_repo
-        if evaluate_ai and ai_policy_current is None and event.chat_id:
-            ai_policy_current = self._capture_ai_policy(
-                event.chat_id, adapter, generation
-            )
         if not user:
             return ReadDecision(False, "no_account")
-        if any(rule.rule_type == RuleType.AUTOREAD for rule in rules):
+        if RuleType.AUTOREAD in rules:
             return ReadDecision(True, "autoread_rule")
 
         # Outgoing messages are not unread incoming messages. Their presence at
@@ -357,24 +327,25 @@ class RuleService:
         if msg.is_outgoing:
             return ReadDecision(False, "outgoing")
 
-        reason = await self._match_global_autoread(user, msg)
+        match = await self._match_global_autoread(user, msg)
         raise_if_task_stopped()
-        if reason:
-            return ReadDecision(True, reason)
+        if match:
+            return match
 
-        reason = ""
         if (
             self.chat_repo is adapter
             and self._account_generation == generation
-            and any(rule.rule_type == RuleType.AI_AUTOREAD for rule in rules)
+            and RuleType.AI_AUTOREAD in rules
         ):
-            if not evaluate_ai:
+            if ai_policy_current is None:
                 return ReadDecision(False, "ai_not_evaluated")
             reason = await self._get_ai_read_reason(
                 event, msg, snapshot, ai_policy_current=ai_policy_current
             )
-        if reason:
-            return ReadDecision(True, reason)
+            if reason:
+                return ReadDecision(
+                    True, reason, None if msg.is_service else msg.classification_text
+                )
 
         return ReadDecision(False, "no_match_or_ai_unavailable")
 
@@ -383,29 +354,49 @@ class RuleService:
         chat_id: int,
         topic_id: Optional[int],
         *,
-        check_current: Optional[Callable[[], None]] = None,
-    ) -> tuple[Optional[User], list[Rule]]:
-        check = check_current or raise_if_task_stopped
-        check()
+        check_current: Callable[[], None],
+    ) -> RuleSnapshot:
+        check_current()
         try:
-            user = await self.user_repo.get_user(self.rule_repo.user_id)
-            check()
-            rules = await self.rule_repo.get_by_chat_and_topic(chat_id, topic_id)
-            check()
-            return user, rules
+            return await self.rule_repo.get_snapshot(self.user_repo, chat_id, topic_id)
         finally:
-            check()
+            check_current()
+
+    async def _snapshot_current(
+        self,
+        adapter: TelethonAdapter,
+        generation: int,
+        chat_id: int,
+        topic_id: int | None,
+        snapshot: RuleSnapshot,
+    ) -> bool:
+        def check() -> None:
+            self._ensure_account_current(adapter, generation)
+
+        try:
+            current, rules = await self._read_snapshot(
+                chat_id, topic_id, check_current=check
+            )
+        except AccountChanged:
+            return False
+        previous, expected = snapshot
+        return (
+            current is not None
+            and previous is not None
+            and current.automation_policy == previous.automation_policy
+            and rules == expected
+        )
 
     async def _queue_automatic_read(
         self,
         adapter: TelethonAdapter,
         generation: int,
-        snapshot: tuple[Optional[User], list[Rule]],
+        snapshot: RuleSnapshot,
         chat_id: int,
         topic_id: Optional[int],
         max_id: Optional[int],
         *,
-        reason: str,
+        decision: ReadDecision,
         chat_name: str,
         link: Optional[str],
         topic_name: Optional[str] = None,
@@ -415,6 +406,7 @@ class RuleService:
     ) -> bool:
         raise_if_task_stopped()
         user, rules = snapshot
+        reason = decision.reason
         selective = reason not in {
             "autoread_rule",
             "autoread_rule_startup",
@@ -438,35 +430,15 @@ class RuleService:
             if not selective
             else (RuleType.AI_AUTOREAD if reason == "ai_ad_detected" else None)
         )
-        if required and not any(rule.rule_type == required for rule in rules):
+        if required and required not in rules:
             return False
 
         async def validate() -> bool:
-            if (
-                self.chat_repo is not adapter
-                or self._account_generation != generation
-                or getattr(adapter, "_retired", False)
-            ):
-                return False
             if ai_policy_current is not None and not ai_policy_current():
                 return False
-
-            def check() -> None:
-                self._ensure_account_current(adapter, generation)
-
-            try:
-                current = await self._read_snapshot(
-                    chat_id, topic_id, check_current=check
-                )
-            except AccountChanged:
-                return False
-            return (
-                self.chat_repo is adapter
-                and self._account_generation == generation
-                and not getattr(adapter, "_retired", False)
-                and (ai_policy_current is None or ai_policy_current())
-                and current == snapshot
-            )
+            return await self._snapshot_current(
+                adapter, generation, chat_id, topic_id, snapshot
+            ) and (ai_policy_current is None or ai_policy_current())
 
         async def on_success() -> None:
             if (
@@ -501,6 +473,7 @@ class RuleService:
             selective=selective,
             chat_name=chat_name,
             topic_name=topic_name,
+            classified_text=decision.classified_text,
         )
         raise_if_task_stopped()
         return accepted
@@ -509,81 +482,167 @@ class RuleService:
         self,
         event: SystemEvent,
         msg: Message,
-        snapshot: tuple[Optional[User], list[Rule]],
+        snapshot: RuleSnapshot,
         *,
-        ai_policy_current: Optional[Callable[[], bool]] = None,
+        ai_policy_current: Callable[[], bool],
     ) -> str:
         raise_if_task_stopped()
-        user = snapshot[0]
-        raw_text = msg.raw_text if msg.raw_text is not None else msg.text
+        user, rules = snapshot
+        rule = rules[RuleType.AI_AUTOREAD]
+        provider = rule.config.get("provider", "gemini")
+        raw_text = msg.classification_text
         if (
             not event.chat_id
             or not user
-            or not self.gemini_api_key
-            or not self.gemini_model
-            or not raw_text
+            or not raw_text.strip()
+            or provider not in ("gemini", "decisions")
+            or (
+                provider == "gemini" and not (self.gemini_api_key and self.gemini_model)
+            )
+            or (provider == "decisions" and (not self.openai_api_key or msg.is_service))
         ):
             return ""
-        if (
-            len(raw_text) > AI_MAX_INPUT_CHARACTERS
-            or self._ai_active >= AI_MAX_CONCURRENT
-        ):
+        if len(raw_text) > AI_MAX_INPUT_CHARACTERS:
             logger.warning(
                 "ai_classification_skipped",
-                reason="input_or_capacity_limit",
+                reason="input_limit",
                 chat_id=event.chat_id,
             )
             return ""
         adapter, generation = self.chat_repo, self._account_generation
-        authorized = ai_policy_current or self._capture_ai_policy(
-            event.chat_id, adapter, generation
+        if not ai_policy_current():
+            return ""
+
+        if not await self._snapshot_current(
+            adapter, generation, event.chat_id, event.topic_id, snapshot
+        ):
+            return ""
+        result = await self._run_ad_check(
+            event, provider, raw_text, ai_policy_current, user=user
+        )
+        return (
+            "ai_ad_detected"
+            if result and result.outcome == "ad" and ai_policy_current()
+            else ""
         )
 
-        if not authorized():
-            return ""
-
-        def check_account() -> None:
-            self._ensure_account_current(adapter, generation)
-
-        try:
-            current = await self._read_snapshot(
-                event.chat_id, event.topic_id, check_current=check_account
+    async def _run_ad_check(
+        self,
+        event: SystemEvent,
+        provider: str,
+        raw_text: str,
+        authorized: Callable[[], bool],
+        *,
+        user: User | None = None,
+        only_once: bool = False,
+    ) -> AdCheck | None:
+        chat_id, msg = event.chat_id, event.message_model
+        if chat_id is None or msg is None or not authorized():
+            return None
+        key = (self._account_generation, chat_id, msg.id)
+        check = None
+        if provider == "decisions":
+            while pending := self._decisions_in_flight.get(key):
+                if (
+                    only_once
+                    or pending.automatic_claimed
+                    or pending.message.edit_date != msg.edit_date
+                    or pending.message.classification_text != raw_text
+                ):
+                    return None
+                pending.automatic_claimed = True
+                verdict = await asyncio.shield(pending.verdict)
+                if not authorized():
+                    return None
+                if verdict is not None:
+                    return verdict
+            check = _DecisionsCheck(
+                msg,
+                asyncio.get_running_loop().create_future(),
+                automatic_claimed=not only_once,
             )
-        except AccountChanged:
-            return ""
-        raise_if_task_stopped()
-        if current != snapshot:
-            return ""
-        if not authorized() or self._ai_active >= AI_MAX_CONCURRENT:
-            return ""
-        self._ai_active += 1
-        matched = False
+            self._decisions_in_flight[key] = check
+        result = None
         try:
-            classifier = self._ai_classifier_factory(user)
-            if authorized() and AI_TIMEOUT_SECONDS > 0:
-                deadline = asyncio.get_running_loop().time() + AI_TIMEOUT_SECONDS
-
-                async def classify() -> Optional[bool]:
-                    # Starting a child yields control after the caller's check.
-                    if not authorized():
+            if only_once:
+                (stored,) = await self.rule_repo.attach_ad_checks(chat_id, [msg])
+                for cached in stored.ad_checks:
+                    if cached.provider == provider and not cached.retryable:
+                        result = cached
+                        return result
+            if (
+                not authorized()
+                or self._ai_active >= AI_MAX_CONCURRENT
+                or AI_TIMEOUT_SECONDS <= 0
+            ):
+                return None
+            result = await self._classify_ad(
+                event, provider, raw_text, authorized, user
+            )
+            if result and authorized():
+                try:
+                    await self.rule_repo.save_ad_check(chat_id, msg, result)
+                    if authorized() and self.on_ad_check:
+                        self.on_ad_check(event, result)
+                except Exception as error:
+                    logger.warning(
+                        "ad_check_save_failed", category=type(error).__name__
+                    )
+                    if only_once:
                         return None
-                    raise_if_task_stopped()
-                    return await classifier.classify_is_ad(raw_text)
+                raise_if_task_stopped()
+                return result
+            return None
+        finally:
+            if check is not None:
+                del self._decisions_in_flight[key]
+                check.verdict.set_result(result)
 
-                result = await run_with_task_deadline(
-                    classify, deadline, name="ai_classification"
+    async def _classify_ad(
+        self,
+        event: SystemEvent,
+        provider: str,
+        raw_text: str,
+        authorized: Callable[[], bool],
+        user: User | None,
+    ) -> AdCheck | None:
+        async def classify() -> AdCheck | None:
+            if not authorized():
+                return None
+            raise_if_task_stopped()
+            if provider == "decisions" and self.openai_api_key:
+                score = await ad_probability(self.openai_api_key, raw_text)
+                if score is None:
+                    return AdCheck(provider, "refused")
+                return AdCheck(
+                    provider,
+                    "ad" if score >= AD_PROBABILITY_THRESHOLD else "below_cutoff",
+                    score,
                 )
-                matched = result is True
+            if provider == "gemini" and user:
+                is_ad = await self._create_ai_classifier(user).classify_is_ad(raw_text)
+                return AdCheck(provider, "ad" if is_ad is True else "not_ad")
+            return None
+
+        self._ai_active += 1
+        try:
+            return await run_with_task_deadline(
+                classify,
+                asyncio.get_running_loop().time() + AI_TIMEOUT_SECONDS,
+                name="ai_classification",
+            )
         except TimeoutError:
             logger.warning(
                 "ai_classification_skipped", reason="timeout", chat_id=event.chat_id
             )
+            return AdCheck(provider, "timeout")
         except Exception as e:
             logger.warning(
                 "ai_classification_failed",
                 chat_id=event.chat_id,
                 category=type(e).__name__,
             )
+            return AdCheck(provider, "failed")
         finally:
             self._ai_active -= 1
             try:
@@ -591,7 +650,6 @@ class RuleService:
                     await self._close_retired_ai_classifiers()
             finally:
                 raise_if_task_stopped()
-        return "ai_ad_detected" if matched and authorized() else ""
 
     async def apply_autoreact(
         self,
@@ -599,29 +657,14 @@ class RuleService:
         topic_id: Optional[int],
         message: Message,
         *,
-        snapshot: Optional[tuple[Optional[User], list[Rule]]] = None,
-        adapter: Optional[TelethonAdapter] = None,
-        generation: Optional[int] = None,
+        snapshot: RuleSnapshot,
+        adapter: TelethonAdapter,
+        generation: int,
     ):
         raise_if_task_stopped()
-        adapter = adapter or self.chat_repo
-        if generation is None:
-            generation = self._account_generation
-
-        def check_account() -> None:
-            self._ensure_account_current(adapter, generation)
-
-        if snapshot is None:
-            try:
-                snapshot = await self._read_snapshot(
-                    chat_id, topic_id, check_current=check_account
-                )
-            except AccountChanged:
-                return
-            raise_if_task_stopped()
         if not snapshot[0]:
             return
-        rule = self._effective_rule(snapshot[1], topic_id, RuleType.AUTOREACT)
+        rule = snapshot[1].get(RuleType.AUTOREACT)
         decision = self._react_decision(rule, message)
         if (
             not decision.should_react
@@ -648,23 +691,8 @@ class RuleService:
             self._album_reaction_pending[album_key] = album_attempt
 
         async def validate() -> bool:
-            if (
-                self.chat_repo is not adapter
-                or self._account_generation != generation
-                or getattr(adapter, "_retired", False)
-            ):
-                return False
-            try:
-                current = await self._read_snapshot(
-                    chat_id, topic_id, check_current=check_account
-                )
-            except AccountChanged:
-                return False
-            return (
-                self.chat_repo is adapter
-                and self._account_generation == generation
-                and not getattr(adapter, "_retired", False)
-                and current == snapshot
+            return await self._snapshot_current(
+                adapter, generation, chat_id, topic_id, snapshot
             )
 
         async def on_complete(success: Optional[bool]) -> None:
@@ -745,11 +773,7 @@ class RuleService:
             raise AccountChanged()
 
     async def run_startup_scan(self, adapter: TelethonAdapter) -> None:
-        try:
-            await self._run_read_scan(adapter, startup=True)
-        except Exception as error:
-            raise_if_task_stopped()
-            logger.warning("startup_scan_failed", category=type(error).__name__)
+        await self._run_read_scan(adapter, startup=True)
 
     async def reconcile_autoread(self, adapter: TelethonAdapter) -> None:
         """Repair missed updates only for explicitly enabled auto-read scopes."""
@@ -757,7 +781,11 @@ class RuleService:
 
     async def _run_read_scan(self, adapter: TelethonAdapter, *, startup: bool) -> None:
         raise_if_task_stopped()
-        if self.chat_repo is not adapter or not adapter.is_connected():
+        if (
+            self.manual_only
+            or self.chat_repo is not adapter
+            or not adapter.is_connected()
+        ):
             return
         generation = self._account_generation
 
@@ -795,8 +823,8 @@ class RuleService:
             snapshot = await self._read_snapshot(chat.id, topic_id, check_current=check)
             user, rules = snapshot
             max_id = (topic or chat).last_message_id
-            if any(rule.rule_type == RuleType.AUTOREAD for rule in rules):
-                reason = explicit_reason
+            if RuleType.AUTOREAD in rules:
+                decision = ReadDecision(True, explicit_reason)
             elif (
                 include_global
                 and topic is None
@@ -811,9 +839,9 @@ class RuleService:
                     message = messages[0] if messages else None
                 if message is None or message.is_outgoing:
                     return False
-                reason = await self._match_global_autoread(user, message)
+                decision = await self._match_global_autoread(user, message)
                 max_id = message.id
-                if not reason:
+                if not decision:
                     return False
             else:
                 return False
@@ -825,7 +853,7 @@ class RuleService:
                 chat.id,
                 topic_id,
                 max_id,
-                reason=reason,
+                decision=decision,
                 chat_name=chat.name,
                 topic_name=topic.name if topic else None,
                 link=f"/forum/{chat.id}" if topic else f"/chat/{chat.id}",
@@ -871,7 +899,7 @@ class RuleService:
                 for topic in topics:
                     check()
                     queued += await queue_scope(chat, topic)
-            except AccountChanged, FloodWaitError:
+            except AccountChanged, FloodWaitError, FloodPremiumWaitError:
                 raise
             except Exception as error:
                 check()
@@ -916,6 +944,59 @@ class RuleService:
                 chat_name=chat_name,
                 topic_name=topic_name,
             )
+
+    async def check_message_with_decisions(
+        self,
+        chat_id: int,
+        msg_id: int,
+        *,
+        topic_id: int | None = None,
+        revision: str | None = None,
+    ) -> tuple[SystemEvent, AdCheck]:
+        if not self.openai_api_key:
+            raise BadRequest("OpenAI Decisions is not configured.")
+        adapter, generation = self.chat_repo, self._account_generation
+
+        def authorized() -> bool:
+            self._ensure_account_current(adapter, generation)
+            return True
+
+        authorized()
+        context = await adapter.get_message_context(chat_id, msg_id)
+        authorized()
+        if not context:
+            raise BadRequest("Message not found.")
+        if not context.scope_known or (
+            topic_id is not None and context.topic_id != topic_id
+        ):
+            raise BadRequest("Message topic does not match this view.")
+        msg = context.message
+        if revision is not None and revision != msg.classification_hash:
+            raise BadRequest("This post changed. Reload and review it before checking.")
+        raw_text = msg.classification_text
+        if (
+            msg.is_service
+            or not raw_text.strip()
+            or len(raw_text) > AI_MAX_INPUT_CHARACTERS
+        ):
+            raise BadRequest("This post has no eligible text or caption.")
+        event = SystemEvent(
+            type="ad_check",
+            text="",
+            chat_name="",
+            chat_id=chat_id,
+            topic_id=context.topic_id,
+            message_model=msg,
+        )
+        result = await self._run_ad_check(
+            event, "decisions", raw_text, authorized, only_once=True
+        )
+        authorized()
+        if result is None:
+            raise BadRequest(
+                "The check is busy or could not be saved. Check the post before trying again."
+            )
+        return event, result
 
     async def simulate_process_message(
         self,
@@ -968,15 +1049,15 @@ class RuleService:
             topic_id=topic_id,
             message_model=msg,
         )
-        read = await self.get_read_decision(event, msg, snapshot, evaluate_ai=False)
+        read = await self.get_read_decision(
+            event, msg, snapshot, ai_policy_current=None
+        )
         ensure_current()
         read_rule = None
         if read.reason == "autoread_rule":
-            read_rule = self._effective_rule(snapshot[1], topic_id, RuleType.AUTOREAD)
-        elif read.reason in {"ai_ad_detected", "ai_not_evaluated"}:
-            read_rule = self._effective_rule(
-                snapshot[1], topic_id, RuleType.AI_AUTOREAD
-            )
+            read_rule = snapshot[1][RuleType.AUTOREAD]
+        elif read.reason == "ai_not_evaluated":
+            read_rule = snapshot[1][RuleType.AI_AUTOREAD]
         read_result: Dict[str, Any] = {
             "status": "would_read" if read.should_read else "skipped",
             "reason": read.reason,
@@ -990,7 +1071,9 @@ class RuleService:
         if read.reason == "ai_not_evaluated":
             read_result["status"] = "not_evaluated"
         elif read.should_read and read.reason != "autoread_rule":
-            allowed = await adapter.can_selectively_read(chat_id, topic_id, msg.id)
+            allowed = await adapter.can_selectively_read(
+                chat_id, topic_id, msg.id, classified_text=read.classified_text
+            )
             ensure_current()
             read_result["safety"] = "passed_current_state" if allowed else "vetoed"
             if not allowed:
@@ -1000,7 +1083,7 @@ class RuleService:
                     reason="unread_safety_veto",
                 )
 
-        react_rule = self._effective_rule(snapshot[1], topic_id, RuleType.AUTOREACT)
+        react_rule = snapshot[1].get(RuleType.AUTOREACT)
         react = self._react_decision(react_rule, msg)
         if not snapshot[0]:
             react = ReactDecision(False, reason="no_account")

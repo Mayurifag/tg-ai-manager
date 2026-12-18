@@ -21,7 +21,7 @@ from src.infrastructure.tasks import (
 )
 from src.rules.models import Rule, RuleType
 from src.users.sqlite_repo import SqliteUserRepository
-from src.requests import parse_autoreact_config, parse_settings
+from src.requests import parse_ai_config, parse_autoreact_config, parse_settings
 
 logger = get_logger(__name__)
 
@@ -242,6 +242,8 @@ async def _do_sync(
                     "config": config,
                 }
             )
+        elif rule_type == RuleType.AI_AUTOREAD:
+            parse_ai_config(config)
         elif config:
             raise ValueError("Invalid rule config")
         scope = (chat_id, topic_id, rule_type)

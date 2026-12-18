@@ -11,11 +11,32 @@
 {% endfor %}</div>
 {% endmacro %}
 
+{% macro attachment(msg) %}
+{% if msg.sticker_source_id %}<div class="attachment-with-actions">{% endif %}
+{{ caller() }}
+{% if msg.sticker_source_id %}
+<div class="artwork-actions attachment-actions" role="group" aria-label="Sticker actions"{% if msg.is_round_video %} data-round{% endif %}>
+<button type="button" class="video-sticker-trigger" data-msg-id="{{ msg.id }}" data-document-id="{{ msg.sticker_source_id }}" aria-label="Make sticker" title="Make sticker" aria-haspopup="dialog" aria-controls="video-sticker-dialog">
+    <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 13.5V7a3 3 0 0 0-3-3H7a3 3 0 0 0-3 3v10a3 3 0 0 0 3 3h6.5a3 3 0 0 0 2.1-.9l3.5-3.5a3 3 0 0 0 .9-2.1Zm-6 6.4V17a3 3 0 0 1 3-3h2.9M8.5 9h.01M14 9h.01M8.5 12.5c1.4 1.4 4.1 1.4 5.5 0"/></svg>
+    Make
+</button>
+<button type="button" class="video-sticker-trigger" data-edit="true" data-msg-id="{{ msg.id }}" data-document-id="{{ msg.sticker_source_id }}" aria-label="Edit sticker" title="Edit sticker" aria-haspopup="dialog" aria-controls="video-sticker-dialog">
+    {{ pencil() }} Edit
+</button>
+</div></div>
+{% endif %}
+{% endmacro %}
+
+{% macro pencil() %}
+<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m15 5 4 4M4 20l5-1L20 8a2.8 2.8 0 0 0-4-4L5 15z"/></svg>
+{% endmacro %}
+
 {% macro render_visual(msg) %}
 {% set frame_width, media_width, media_height = msg.media_geometry %}
+{% call attachment(msg) %}
 <div class="media-preview-frame" style="--media-width: {{ frame_width }}px; --media-ratio: {{ media_width }} / {{ media_height }}">
     {% if msg.is_video %}
-    <video controls playsinline preload="none" poster="{{ media_root }}/{{ chat_id }}/{{ msg.id }}/poster"{% if msg.is_animation %} muted loop aria-label="GIF"{% endif %} class="message-video" src="{{ media_root }}/stream/{{ chat_id }}/{{ msg.id }}"></video>
+    <video controls playsinline preload="none" data-preview="{{ media_root }}/{{ chat_id }}/{{ msg.id }}/poster"{% if msg.is_round_video %} data-round aria-label="Video note"{% elif msg.is_animation %} muted loop aria-label="GIF"{% endif %} class="message-video" src="{{ media_root }}/stream/{{ chat_id }}/{{ msg.id }}"></video>
     {% elif msg.is_gif %}
     <img src="{{ media_root }}/stream/{{ chat_id }}/{{ msg.id }}" class="inline-media" loading="lazy" alt="GIF">
     {% else %}
@@ -25,34 +46,87 @@
     </button>
     {% endif %}
 </div>
+{% endcall %}
 {% endmacro %}
 
 {% macro sticker_art(msg) %}
     {% if msg.is_video %}
-    <video class="message-sticker" width="240" autoplay playsinline muted loop preload="none" poster="{{ media_root }}/{{ chat_id }}/{{ msg.id }}/poster" aria-label="{{ msg.sticker_emoji or 'Animated sticker' }}" src="{{ media_root }}/stream/{{ chat_id }}/{{ msg.id }}"></video>
+    <span class="video-sticker-art">
+    <video class="message-sticker" width="240" playsinline muted loop preload="none" data-preview="{{ media_root }}/{{ chat_id }}/{{ msg.id }}/poster" aria-label="{{ msg.sticker_emoji or 'Animated sticker' }}" data-animation="{{ media_root }}/{{ chat_id }}/{{ msg.id }}"></video>
+    <span aria-hidden="true">{{ msg.sticker_emoji or 'Sticker' }}</span>
+    </span>
     {% else %}
-    <img class="message-sticker" src="{{ media_root }}/{{ chat_id }}/{{ msg.id }}" loading="lazy" alt="{{ msg.sticker_emoji or 'Sticker' }}">
+    <img class="message-sticker" data-preview="{{ media_root }}/{{ chat_id }}/{{ msg.id }}" alt="{{ msg.sticker_emoji or 'Sticker' }}">
     {% endif %}
+{% endmacro %}
+
+{% macro render_audio(msg) %}
+{% set src = media_root ~ '/' ~ chat_id ~ '/' ~ msg.id %}
+{% if msg.is_voice %}
+<voice-note>
+    <button type="button" class="voice-play" aria-label="Play voice message">
+        <svg aria-hidden="true" viewBox="0 0 24 24" fill="currentColor">
+            <path d="M7 5.2a1.2 1.2 0 0 1 1.8-1L20 11a1.2 1.2 0 0 1 0 2L8.8 19.8a1.2 1.2 0 0 1-1.8-1Z"/>
+            <path d="M6 5h4v14H6zm8 0h4v14h-4z"/>
+        </svg>
+    </button>
+    <div class="voice-wave">
+        <svg aria-hidden="true" viewBox="0 0 192 32" preserveAspectRatio="none" data-levels="{{ msg.voice_waveform | tojson }}">
+            <path/><path/>
+        </svg>
+        <input type="range" min="0" max="{{ msg.voice_duration }}" step="0.1" value="0" aria-label="Voice message position">
+    </div>
+    <button type="button" class="voice-toggle" aria-label="Show voice message as text" aria-expanded="false"
+        title="Show text on this device · GigaAM v4 (255 MB on first use)">
+        <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M2 12h8m-3-3 3 3-3 3M12 18l4.8-12h.4L22 18m-8.5-4h7"/>
+            <path d="m6 15 6-6 6 6"/>
+        </svg>
+    </button>
+    <details>
+        <summary title="More playback controls"><span></span></summary>
+        <audio controls preload="none" src="{{ src }}"></audio>
+    </details>
+    <div class="voice-text" role="status" dir="auto"></div>
+    <div class="voice-tools" hidden>
+        <button type="button" class="voice-polish" title="Send only this transcript to Gemini">Polish with Gemini</button>
+        <span role="status"></span>
+    </div>
+</voice-note>
+{% else %}
+<div class="audio-player">
+    <div class="attachment-title">{{ msg.audio_title or 'Audio' }}</div>
+    {% if msg.audio_performer %}<div class="attachment-detail">{{ msg.audio_performer }}</div>{% endif %}
+    <audio controls preload="none" src="{{ src }}"></audio>
+</div>
+{% endif %}
 {% endmacro %}
 
 {% macro render_sticker(msg) %}
     {% if msg.has_sticker_pack %}
+    <div class="chat-pack" data-pack-key="{{ msg.sticker_pack_key or '' }}">
     <button type="button" class="sticker-pack-trigger" data-msg-id="{{ msg.id }}" aria-haspopup="dialog" aria-controls="sticker-pack-dialog" aria-label="View {{ msg.sticker_emoji or 'sticker' }} pack">
         {{ sticker_art(msg) }}
     </button>
+    <a class="artwork-actions chat-pack-edit" hidden>{{ pencil() }} Edit pack</a>
+    </div>
     {% else %}
     {{ sticker_art(msg) }}
     {% endif %}
 {% endmacro %}
 
+{% macro ad_badge(part) -%}
+{% for check in part.ad_checks %}<span class="ad-check" data-check-id="{{ part.id }}" data-provider="{{ check.provider }}" title="{{ check.title }}">{{ check.label }}</span>{% endfor %}
+{%- endmacro %}
+
 {% for msg in messages %}
 {% if msg.is_service %}
-<div class="service-message-row" id="msg-{{ msg.id }}" data-id="{{ msg.id }}" data-oldest-id="{{ msg.id }}"{% if msg.edit_date %} data-edit-date="{{ msg.edit_date.isoformat() }}"{% endif %}>
-    <div class="service-message-bubble">{{ msg.sender_name }} {{ msg.text | safe }}</div>
+<div class="service-message-row" id="msg-{{ msg.id }}" data-id="{{ msg.id }}" data-oldest-id="{{ msg.id }}"{% if msg.edit_date %} data-edit-date="{{ msg.edit_date.isoformat() }}" data-edited-text-hash="{{ msg.edited_text_hash }}"{% endif %}>
+    <div class="service-message-bubble">{{ msg.sender_name }} {{ msg.text | safe }}{{ ad_badge(msg) }}</div>
 </div>
 {% else %}
 <article class="message-row {{ 'outgoing' if msg.is_outgoing else 'incoming' }}" id="msg-{{ msg.id }}"
-    data-id="{{ msg.id }}" data-oldest-id="{{ msg.album_parts[0].id if msg.album_parts else msg.id }}"{% if msg.edit_date %} data-edit-date="{{ msg.edit_date.isoformat() }}"{% endif %}{% if msg.grouped_id %} data-grouped-id="{{ msg.grouped_id }}"{% endif %}>
+    data-id="{{ msg.id }}" data-oldest-id="{{ msg.album_parts[0].id if msg.album_parts else msg.id }}"{% if msg.edit_date %} data-edit-date="{{ msg.edit_date.isoformat() }}" data-edited-text-hash="{{ msg.edited_text_hash }}"{% endif %}{% if msg.grouped_id %} data-grouped-id="{{ msg.grouped_id }}"{% endif %}>
     {% if not msg.is_outgoing %}
     <div class="message-avatar">
         {% if msg.avatar_url %}
@@ -77,19 +151,15 @@
         {% set count = msg.album_parts | length %}
         <div class="media-content album-grid {{ 'items-' ~ count if count <= 4 else 'items-more' }}">
             {% for part in msg.album_parts %}
-            <div class="album-item"{% if part.id != msg.id %} id="msg-{{ part.id }}"{% endif %} data-message-id="{{ part.id }}"{% if part.edit_date %} data-edit-date="{{ part.edit_date.isoformat() }}"{% endif %}>
+            <div class="album-item"{% if part.id != msg.id %} id="msg-{{ part.id }}"{% endif %} data-message-id="{{ part.id }}"{% if part.edit_date %} data-edit-date="{{ part.edit_date.isoformat() }}" data-edited-text-hash="{{ part.edited_text_hash }}"{% endif %}>
                 {% if part.is_sticker %}
                 {{ render_sticker(part) }}
                 {% elif part.is_video or part.is_gif or part.is_photo %}
                 {{ render_visual(part) }}
                 {% elif part.is_audio %}
-                <div class="audio-player">
-                    <div class="attachment-title">{{ '🎤 Voice message' if part.is_voice else (part.audio_title or 'Audio') }}</div>
-                    {% if part.audio_performer %}<div class="attachment-detail">{{ part.audio_performer }}</div>{% endif %}
-                    <audio controls preload="none" src="{{ media_root }}/{{ chat_id }}/{{ part.id }}"></audio>
-                </div>
+                {{ render_audio(part) }}
                 {% else %}
-                <a class="file-attachment" href="{{ media_root }}/{{ chat_id }}/{{ part.id }}/full">{{ part.file_name or 'Open attachment' }}</a>
+                {% call attachment(part) %}<a class="file-attachment" href="{{ media_root }}/{{ chat_id }}/{{ part.id }}/full">{{ part.file_name or 'Open attachment' }}</a>{% endcall %}
                 {% endif %}
                 {{ render_reactions(part, loop.index) }}
             </div>
@@ -100,11 +170,7 @@
         {% elif msg.is_video or msg.is_gif or msg.is_photo %}
         <div class="media-content">{{ render_visual(msg) }}</div>
         {% elif msg.is_audio %}
-        <div class="audio-player">
-            <div class="attachment-title">{{ '🎤 Voice message' if msg.is_voice else (msg.audio_title or 'Audio') }}</div>
-            {% if msg.audio_performer %}<div class="attachment-detail">{{ msg.audio_performer }}</div>{% endif %}
-            <audio controls preload="none" src="{{ media_root }}/{{ chat_id }}/{{ msg.id }}"></audio>
-        </div>
+        {{ render_audio(msg) }}
         {% elif msg.is_poll %}
         <div class="poll-content">
             <div class="attachment-detail">Poll · View only</div>
@@ -112,9 +178,11 @@
             {% for option in msg.poll_options %}<div class="poll-option">{{ option }}</div>{% endfor %}
         </div>
         {% elif msg.is_document %}
+        {% call attachment(msg) %}
         <a class="file-attachment" href="{{ media_root }}/{{ chat_id }}/{{ msg.id }}/full">
             <span aria-hidden="true">📄</span><span><strong>{{ msg.file_name or 'File' }}</strong>{% if msg.file_size is not none %}<small>{{ msg.file_size | filesizeformat }}</small>{% endif %}</span>
         </a>
+        {% endcall %}
         {% elif msg.has_media and not msg.webpage_url %}
         <div class="attachment-detail">Unsupported attachment</div>
         {% endif %}
@@ -128,6 +196,13 @@
         {% endif %}
 
         {% if not msg.album_parts %}{{ render_reactions(msg) }}{% endif %}
+        {% for part in msg.album_parts or [msg] %}
+        {{ ad_badge(part) }}
+        {% set check_text = part.classification_text | trim %}
+        {% if current_user and current_user.debug_mode and check_text and 'decisions' not in (part.ad_checks | rejectattr('retryable') | map(attribute='provider') | list) %}
+        <button type="button" class="ad-check debug-decisions" data-run-decisions="{{ part.id }}" data-revision="{{ part.classification_hash }}" title="Send this post to OpenAI without marking it read">Check with Decisions</button>
+        {% endif %}
+        {% endfor %}
         {% if current_user and current_user.debug_mode %}<button type="button" class="debug-process" onclick="debugProcessMessage(this, {{ msg.id }})" aria-label="Dry run rules" title="Dry run rules">⚙️</button>{% endif %}
         <time class="time local-time" datetime="{{ msg.date.isoformat() }}" data-timestamp="{{ msg.date.isoformat() }}"></time>
     </div>

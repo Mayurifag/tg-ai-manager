@@ -9,6 +9,9 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+import httpx2
+from alembic import command
+from alembic.config import Config
 from google.genai.errors import APIError
 from telethon import errors, types
 
@@ -82,13 +85,14 @@ class PrivateBrief(unittest.IsolatedAsyncioTestCase):
         temp = self.enterContext(TemporaryDirectory())
         db_path = str(Path(temp) / "test.db")
         with patch(
-            "src.config.get_settings", return_value=SimpleNamespace(DB_PATH=db_path)
+            "src.config.get_settings",
+            return_value=SimpleNamespace(DB_PATH=db_path, TG_API_HASH="fixture"),
         ):
             run_migrations(str(Path(__file__).resolve().parents[1]))
         self.app = app = create_app()
         app.before_serving_funcs.clear()
         app.after_serving_funcs.clear()
-        app.brief_store = BriefStore(db_path)
+        app.brief_store = BriefStore(db_path, api_hash="fixture")
         app.user_repo = SimpleNamespace(get_user=self.get_user)
         self.account = app.accounts[1] = SimpleNamespace(
             account_id=1,
@@ -103,7 +107,12 @@ class PrivateBrief(unittest.IsolatedAsyncioTestCase):
             _account_transition_revision=0,
             events=EventBroadcaster(prefix="/accounts/1"),
             managed_tasks=BackgroundTasks(get_logger(__name__)),
-            rule_service=SimpleNamespace(get_effective_rules=self.empty_rules),
+            rule_service=SimpleNamespace(
+                rule_repo=SimpleNamespace(get_effective_rules=self.empty_rules),
+                openai_api_key=None,
+                gemini_api_key="test-key",
+                gemini_model="global-model",
+            ),
         )
         self.addAsyncCleanup(self.account.managed_tasks.shutdown)
         self.telegram = FixtureTelegram()
@@ -186,6 +195,39 @@ class PrivateBrief(unittest.IsolatedAsyncioTestCase):
 
     async def close(self):
         pass
+
+    async def test_polish_sends_only_one_transcript_and_rejects_price_changes(self):
+        self.enterContext(patch("src.web.routes.chat.prompt", return_value="polish"))
+        original = "Ну, смета полная будет стоить 40 000 рублей."
+        polished = "Полная смета будет стоить 40 000 рублей."
+        payloads = []
+
+        async def respond(payload):
+            payloads.append(payload)
+            return {"text": polished}
+
+        self.respond = respond
+
+        async def polish(text, **extra):
+            return await self.client.post(
+                "/accounts/1/api/voice/polish",
+                headers={
+                    "X-Account-Token": self.account.tg_adapter.account_token,
+                    "X-Requested-With": "XMLHttpRequest",
+                },
+                json={"text": text, **extra},
+            )
+
+        self.assertEqual((await polish(original, history=["private"])).status_code, 400)
+        self.assertEqual((await polish(" ")).status_code, 400)
+        self.assertEqual((await polish("x" * 8001)).status_code, 400)
+        response = await polish(original)
+        self.assertEqual(await response.get_json(), {"text": polished})
+        self.assertEqual(payloads, [{"transcript": original}])
+        polished = polished.replace("40 000", "80 000")
+        response = await polish(original)
+        self.assertEqual(response.status_code, 502)
+        self.assertNotIn("text", await response.get_json())
 
     async def api(self, path, *, body=None, status=200, token=None, peer=PEER):
         response = await self.client.open(
@@ -313,6 +355,104 @@ class PrivateBrief(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(previous["superseded_by"], current["id"])
 
+    async def test_removing_a_prior_fact_pauses_the_chunk_before_retry_or_commit(self):
+        self.enterContext(patch("src.brief.extraction.SERVER_RETRY_DELAYS", (0,)))
+        for outcome in ("timeout", "server", "invalid", "success"):
+            with self.subTest(outcome=outcome):
+                await self.api("/clear", body={})
+                self.telegram.messages = {10: telegram_message(10, "I live in Lyon")}
+                started, release = asyncio.Event(), asyncio.Event()
+                requests = []
+
+                async def respond(payload):
+                    (message,) = payload["new_messages"]
+                    if message["id"] == 10:
+                        return [claim(message)]
+                    requests.append([row["text"] for row in payload["prior_facts"]])
+                    if len(requests) == 1:
+                        started.set()
+                        await release.wait()
+                        if outcome == "timeout":
+                            raise httpx2.ReadTimeout("timeout")
+                        if outcome == "server":
+                            raise APIError(503, {})
+                        if outcome == "invalid":
+                            return [None]
+                    return [claim(message, value="paris")]
+
+                self.respond = respond
+                (fact,) = (await self.scan())["facts"]
+                self.telegram.messages = {20: telegram_message(20, "I moved to Paris")}
+                async with asyncio.TaskGroup() as group, asyncio.timeout(3):
+                    pending = group.create_task(self.scan())
+                    await started.wait()
+                    await self.api(f"/fact/{fact['id']}", body={"action": "remove"})
+                    release.set()
+
+                paused = pending.result()
+                self.assertEqual(requests, [["I live in Lyon"]])
+                self.assertEqual(paused["facts"], [])
+                self.assertEqual(paused["scan"]["cursor"], 10)
+                self.assertEqual(paused["scan"]["through_id"], 20)
+                self.assertIsNone(paused["scan"]["failure"])
+                resumed = await self.scan()
+                self.assertEqual(requests, [["I live in Lyon"], []])
+                self.assertEqual(resumed["scan"]["cursor"], 20)
+                self.assertEqual(resumed["facts"][0]["text"], "I moved to Paris")
+
+    async def test_upgrade_removes_deleted_details_and_preserves_chat_specific_suppression(
+        self,
+    ):
+        root = Path(__file__).resolve().parents[1]
+        path = str(Path(self.app.brief_store.db_path).with_name("old.db"))
+        store = BriefStore(path, api_hash="fixture")
+        with patch(
+            "src.config.get_settings",
+            return_value=SimpleNamespace(DB_PATH=path, TG_API_HASH="fixture"),
+        ):
+            config = Config(str(root / "alembic.ini"))
+            config.set_main_option("script_location", str(root / "migrations"))
+            config.attributes["configure_logging"] = False
+            command.upgrade(config, "021_stable_rule_ids")
+            with store._connect() as db:
+                db.execute("""
+                    INSERT INTO brief_facts
+                        (id,account_id,peer_id,section,subject,speaker,slot,value_key,kind,text,source_last)
+                    VALUES (1,1,42,'person','peer','peer','city','lyon','asserted',NULL,10),
+                           (2,1,43,'person','peer','peer','city','lyon','asserted',NULL,11),
+                           (3,1,43,'person','peer','peer','city','paris','asserted','Lives in Paris',12)
+                """)
+            run_migrations(str(root))
+
+        with store._connect() as db:
+            self.assertNotIn("lyon", "\n".join(db.iterdump()).lower())
+            self.assertEqual(
+                db.execute("SELECT text FROM brief_facts").fetchone()[0],
+                "Lives in Paris",
+            )
+            self.assertEqual(
+                db.execute(
+                    "SELECT COUNT(DISTINCT fingerprint) FROM brief_deletions"
+                ).fetchone()[0],
+                2,
+            )
+
+        self.app.brief_store = self.account.brief_store = store
+        self.telegram.messages[20] = telegram_message(20, "I live in Lyon")
+
+        async def respond(payload):
+            return [claim(payload["new_messages"][0])]
+
+        self.respond = respond
+        self.assertEqual((await self.scan())["facts"], [])
+        await self.api("/clear", body={})
+        (fact,) = (await self.scan())["facts"]
+        self.assertEqual(fact["text"], "I live in Lyon")
+        with store._connect() as db:
+            self.assertEqual(
+                db.execute("SELECT id FROM brief_deletions").fetchone()[0], 2
+            )
+
     async def test_deleted_fact_still_retires_the_fact_that_it_replaces(self):
         self.telegram.messages[10] = telegram_message(10, "I live in Paris")
 
@@ -327,6 +467,10 @@ class PrivateBrief(unittest.IsolatedAsyncioTestCase):
         self.respond = respond
         (deleted,) = (await self.scan())["facts"]
         await self.api(f"/fact/{deleted['id']}", body={"action": "remove"})
+        with self.app.brief_store._connect() as db:
+            self.assertIsNone(db.execute("SELECT * FROM brief_facts").fetchone())
+            self.assertIsNone(db.execute("SELECT * FROM brief_evidence").fetchone())
+            self.assertNotIn("paris", "\n".join(db.iterdump()).lower())
 
         self.telegram.messages[20] = telegram_message(20, "I moved to Lyon")
         (current,) = (await self.scan())["facts"]
@@ -337,6 +481,10 @@ class PrivateBrief(unittest.IsolatedAsyncioTestCase):
         (previous,) = (await self.api("/archive"))["facts"]
         self.assertEqual(previous["text"], "I moved to Lyon")
         self.assertEqual(previous["superseded_by"], deleted["id"])
+        await self.api("/clear", body={})
+        self.telegram.messages = {10: telegram_message(10, "I live in Paris")}
+        (restored,) = (await self.scan())["facts"]
+        self.assertEqual(restored["text"], "I live in Paris")
 
     async def test_failed_chunk_resumes_and_keeps_original_source(self):
         self.telegram.messages.update(
@@ -619,6 +767,7 @@ class PrivateBrief(unittest.IsolatedAsyncioTestCase):
                 through=10,
                 end=10,
                 count=1,
+                prior=[],
                 facts=[
                     Fact(
                         "person",

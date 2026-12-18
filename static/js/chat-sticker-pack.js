@@ -33,8 +33,39 @@ function validPack(data) {
 
 function packLink(pack) {
   const query = new URLSearchParams({ pack: pack.id, slug: pack.slug });
+  if (pack.owned) query.set("view", "owned");
   return window.TG.accountPath(`/stickers?${query}`);
 }
+
+let ownershipRequest;
+container.addEventListener("sticker-pack-saved", () => {
+  ownershipRequest = null;
+});
+async function revealEdit(event) {
+  const badge = event.target.closest(".chat-pack");
+  if (!badge?.dataset.packKey || badge.contains(event.relatedTarget)) return;
+  try {
+    ownershipRequest ??= json("packs").then((packs) => {
+      const links = new Map();
+      for (const pack of packs.filter((item) => item.owned)) {
+        const href = packLink(pack);
+        links.set(pack.id, href);
+        links.set(pack.slug.toLowerCase(), href);
+      }
+      return links;
+    });
+    const href = (await ownershipRequest).get(badge.dataset.packKey);
+    if (href && badge.isConnected) {
+      const edit = badge.querySelector(".chat-pack-edit");
+      edit.href = href;
+      edit.hidden = false;
+    }
+  } catch {
+    ownershipRequest = null;
+  }
+}
+container.addEventListener("pointerover", revealEdit);
+container.addEventListener("focusin", revealEdit);
 
 function renderTiles(items) {
   const tiles = new Map();
@@ -110,6 +141,7 @@ async function openPack(trigger) {
     title.textContent = data.pack.name || "Sticker pack";
     status.textContent = `${data.items.length} ${data.items.length === 1 ? "sticker" : "stickers"}`;
     manage.href = packLink(data.pack);
+    manage.textContent = data.pack.owned ? "Edit pack" : "Manage sticker pack";
     manage.hidden = false;
     const tiles = renderTiles(data.items);
     grid.hidden = false;

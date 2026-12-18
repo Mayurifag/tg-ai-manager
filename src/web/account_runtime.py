@@ -8,12 +8,13 @@ from src.application.interactors import ChatInteractor
 from src.brief.scan import BriefScans
 from src.config import get_settings
 from src.container import account_prefix
-from src.domain.errors import AccountChanged, TelegramUnavailable
-from src.domain.models import SystemEvent
+from src.domain.errors import AccountChanged
+from src.domain.models import AdCheck, SystemEvent
 from src.infrastructure.event_bus import EventBus
 from src.infrastructure.logging import get_logger
 from src.infrastructure.maintenance import (
     job_background_maintenance,
+    job_startup_scan,
     job_telegram_recovery,
 )
 from src.infrastructure.tasks import (
@@ -60,6 +61,7 @@ class AccountRuntime:
         self.events = EventBroadcaster(prefix=account_prefix(account_id))
         self._account_transition_revision = 0
         self._account_transition_depth = 0
+        self.failed_relink: tuple[str, str] | None = None
         self.tg_adapter = self._new_adapter(user)
         self.action_repo = ValkeyActionRepository(
             settings.VALKEY_URL, user_id=account_id
@@ -70,13 +72,17 @@ class AccountRuntime:
             self.action_repo,
             self.tg_adapter,
             self.user_repo,
+            manual_only=settings.MANUAL_ONLY,
             gemini_api_key=settings.GEMINI_API_KEY,
             gemini_model=settings.GEMINI_MODEL,
+            openai_api_key=settings.OPENAI_API_KEY,
+            on_ad_check=self._ad_check_changed,
         )
         self.chat_interactor = ChatInteractor(
             self.tg_adapter,
             self.action_repo,
             observe_dialogs=self.rule_service.rule_repo.observe_dialogs,
+            attach_ad_checks=self.rule_service.rule_repo.attach_ad_checks,
         )
         self.managed_tasks = BackgroundTasks(logger)
         self.event_bus = EventBus()
@@ -89,6 +95,12 @@ class AccountRuntime:
         self.event_bus.subscribe(broadcast)
         self.event_bus.subscribe(self._persist_event)
         self.event_bus.subscribe(self.rule_service.handle_new_message_event)
+
+    def _ad_check_changed(self, event: SystemEvent, result: AdCheck):
+        if event.chat_id is None:
+            raise ValueError("An ad check requires a chat")
+        self.chat_interactor.ad_check_changed(event.chat_id, event.topic_id)
+        self.events.notify_ad_check(event, result)
 
     def _new_adapter(self, user=None) -> TelethonAdapter:
         settings = get_settings()
@@ -109,9 +121,11 @@ class AccountRuntime:
         return adapter
 
     async def _persist_event(self, event: SystemEvent) -> None:
-        if event.type in {"profile_updated", "chat_list_changed"} or (
-            event.type == "read" and event.read_origin == "remote"
-        ):
+        if event.type in {
+            "profile_updated",
+            "chat_list_changed",
+            "resync_required",
+        } or (event.type == "read" and event.read_origin == "remote"):
             return
         await run_with_task_deadline(
             lambda: self.event_repo.add_event(event),
@@ -159,40 +173,57 @@ class AccountRuntime:
             except BaseException:
                 await cleanup_resource("replacement_telegram", adapter.disconnect)
                 raise
-            self.tg_adapter = adapter
-            self.chat_interactor.replace_repository(adapter)
-            self.rule_service.chat_repo = adapter
+            self.failed_relink = None
+            self._publish_adapter(adapter)
         return adapter
 
-    async def connect_saved(self, user) -> None:
-        await self.chat_interactor.initialize()
-        identity = self.tg_adapter.verified_account_id
-        if user.telegram_id is None and identity and self.tg_adapter.is_connected():
-            await self.user_repo.update_fields(
-                user.id, {"telegram_id": identity}, expected_session=user.session_string
-            )
+    def _publish_adapter(self, adapter: TelethonAdapter) -> None:
+        self.tg_adapter = adapter
+        self.chat_interactor.replace_repository(adapter)
+        self.rule_service.chat_repo = adapter
 
-    def schedule_startup_scan(self) -> None:
-        adapter = self.tg_adapter
+    async def restore_saved_login(self, attempt: TelethonAdapter, user) -> None:
+        if (
+            self.shutdown_event.is_set()
+            or self.tg_adapter is not attempt
+            or attempt._source_session_string
+            or not user
+            or not user.session_string
+        ):
+            return
+        with self.transition():
+            saved = self._new_adapter(user)
+            status = attempt.get_qr_status()
+            if attempt._login_attempt_id and status in {"expired", "error"}:
+                self.failed_relink = (attempt._login_attempt_id, status)
+            attempt.retire()
+            self._publish_adapter(saved)
+            await cleanup_resource("failed_relink", attempt.disconnect)
 
-        async def scan():
-            if not adapter.is_connected():
-                return
-            try:
-                await self.chat_interactor.get_chat_list()
-            except TelegramUnavailable:
-                pass
-            await self.rule_service.run_startup_scan(adapter)
+    async def watch_relink(self, attempt, user, qr_task) -> None:
+        await asyncio.shield(qr_task)
+        if attempt.get_qr_status() in {"expired", "error"}:
+            async with self.login_lock:
+                await self.restore_saved_login(attempt, user)
 
-        self.managed_tasks.create(scan(), "startup_scan")
+    def schedule_startup_scan(self, adapter) -> None:
+        self.managed_tasks.create(
+            job_startup_scan(
+                self.rule_service, self.chat_interactor, adapter, self.shutdown_event
+            ),
+            "startup_scan",
+        )
 
     def start_jobs(self) -> None:
         tasks = self.managed_tasks
-        self.schedule_startup_scan()
         tasks.create(self.chat_interactor.run_prefetch_workers(), "chat_prefetch")
         tasks.create(
             job_telegram_recovery(
-                self.rule_service, self.user_repo, self.shutdown_event, self.account_id
+                self.rule_service,
+                self.user_repo,
+                self.shutdown_event,
+                self.account_id,
+                self.schedule_startup_scan,
             ),
             "telegram_recovery",
         )
@@ -200,6 +231,7 @@ class AccountRuntime:
             job_background_maintenance(
                 self.action_repo,
                 self.event_repo,
+                self.rule_service.rule_repo,
                 self.chat_interactor,
                 self.user_repo,
                 self.shutdown_event,

@@ -44,7 +44,7 @@ const listView = () => view in labels;
 const pack = (id = source) => packs.find((item) => item.id === id);
 let packs = [],
   items = null,
-  view = "installed",
+  view = linkedPack && query.get("view") === "owned" ? "owned" : "installed",
   source = null,
   results = null;
 let linkedSource = linkedPack;
@@ -625,27 +625,25 @@ async function refreshAfterWrite({ kind, action }) {
     });
 }
 
-function removeScanMatches(ids) {
-  if (!results) return;
-  const removed = new Set(ids);
+function removeScanMatches(removed, scan = results) {
+  if (!scan) return;
   results = {
-    ...results,
-    exact: results.exact
+    ...scan,
+    exact: scan.exact
       .map((group) => group.filter((item) => !removed.has(key(item))))
       .filter((group) => group.length > 1),
-    lookalikes: results.lookalikes.filter((pair) =>
+    lookalikes: scan.lookalikes.filter((pair) =>
       pair.items.every((item) => !removed.has(key(item))),
     ),
   };
   renderGrid();
 }
 
-function showScanResults(state) {
+function showScanResults(state, removed) {
   stopItemLoad();
-  results = state;
   grid.resetSelection();
+  removeScanMatches(removed, state);
   markOpenPack();
-  renderGrid();
 }
 
 $("packs").textContent = "Loading packs…";
@@ -688,6 +686,12 @@ async function openLinkedPack() {
 }
 
 async function initialize() {
+  if (view === "owned") {
+    $("views").querySelector("[aria-current]")?.removeAttribute("aria-current");
+    $("views")
+      .querySelector('[data-view="owned"]')
+      .setAttribute("aria-current", "page");
+  }
   const preview = document.getElementById("st-pack-preview");
   if (preview) {
     packs = JSON.parse(preview.textContent);
@@ -711,7 +715,7 @@ async function initialize() {
       await openSource(null);
       if (!wasLinked) return;
     }
-    if (!source && !results && view === "installed") await openLinkedPack();
+    if (!source && !results && !listView()) await openLinkedPack();
     else if (items && !results) {
       renderGridHeading();
       grid.updateView(stickerMoveHandle());

@@ -1,58 +1,58 @@
 # Telegram AI Manager
 
-A LOT OF WORK TO BE DONE IN THIS REPO! ASLO ITS VIBE-CODED PRETTY MUCH!!
+A personal web app for managing several Telegram accounts through Telethon. Switch accounts in the sidebar or browse
+their chats together. Everyone with web access can use all connected accounts.
 
-Personal assisstant for telegram accounts with tons of (yet developing) features like auto-read/skipping ads or trash
-messages or finding information in those shitty city chats, auto-replying/likes, etc. Might manage multiple user
-accounts via MTProto API. In future I might also add local models which might be learned on the context of specific chat
-and user might ask questions to it.
-
-Managed via web interface, which deployed to VPS using docker image and env variables. Built using Telethon. Async
-event-driven architecture. Gemini used as an AI provider. SQLite stores account settings and rules; Valkey stores
-short-lived action and debug history. There is also logging of actions done by manager.
+- Set auto-read and reaction rules for chats and forum topics. Filter messages by sender username, regular
+  expression, poll or service message. Choose Gemini or OpenAI Decisions to check for ads.
+- Open **Brief** in a private conversation to build or update a summary of facts with source quotes. You can pause
+  the scan, edit saved facts and ask Gemini for reply drafts. You decide what to send.
+- Manage sticker packs, look for duplicates and turn a video clip into a sticker.
+- Review actions and use debug mode to inspect events, simulate rules or run a manual Decisions check.
 
 ## Setup
 
-1. Install uv and git-crypt.
-2. Run `git-crypt unlock` with an authorized GPG key. Published production images already contain the prompt bundle and
-   do not require git-crypt.
-3. **Get Telegram Credentials**
-   - Go to [my.telegram.org](https://my.telegram.org)
-   - Login with your phone number
-   - Go to "API development tools"
-   - Create a new application (values don't matter much)
-   - Copy `api_id` and `api_hash` and add them into `.env`
-4. Launch app `make`.
+1. Install Docker with Compose, Make and git-crypt.
+2. Run `git-crypt unlock` with an authorized GPG key for the AI prompts. The published image includes the prompts.
+3. Copy `.env.example` to `.env`. Open **API development tools** at [my.telegram.org](https://my.telegram.org),
+   create an application and set `TG_API_ID` and `TG_API_HASH`. Keep the hash stable. It protects saved sessions.
+4. Run `make`, open <http://localhost:8000> and scan the QR code in Telegram.
 
-### **Access Web Interface**
+To try the app with automatic rules off, run `make preview` and open <http://localhost:14873>. This uses a separate
+account database. Manual actions still affect Telegram. Stop it with `make preview-stop`.
 
-Open <http://localhost:8000>
+### Optional AI features
 
-If its exposed to external internet or you are running production image, it MUST BE PROTECTED via some app like
-tinyauth.
+Set `GEMINI_API_KEY` and `GEMINI_MODEL` for briefs, reply drafts and Gemini ad checks. Set `OPENAI_API_KEY` for
+Decisions. These settings apply to all accounts. Decisions marks a message as an ad at 90% probability or higher.
 
-## Production Deployment reference (docker-compose file)
+Ad checks send message text or captions to the selected provider. Manual checks always use Decisions. Briefs and
+drafts can send chat history and relevant saved facts to Gemini. The app masks ordinary email addresses in requests.
+Names and other identifying details can remain.
+
+SQLite stores account settings, rules, briefs and ad results. Results expire 30 days after each check. Existing results
+without a timestamp get 30 days from the upgrade. Forgetting an account keeps its private profiles, facts and saved
+quotes. Use **Clear AI memory** in the chat before removing the account to clear its AI memory. Valkey keeps
+short-lived action and debug history.
+
+## Production deployment
+
+Keep the app port on loopback. Use a reverse proxy with external authentication, such as Tinyauth, for remote access.
+The image includes Valkey. Use the same `.env` settings as above.
 
 ```yaml
 services:
-  # it actually that minimal config, single monolith image container
   tg-manager:
     image: ghcr.io/mayurifag/tg-ai-manager:latest
     ports:
       - "127.0.0.1:14123:8000"
-    environment:
-      # Must have:
-      - TG_API_ID=123456          # Replace with your ID
-      - TG_API_HASH=abcdef123...  # Replace with your Hash
-      # Optional:
-      - CACHE_MAX_SIZE_MB=500
+    env_file: .env
     volumes:
       - ./tg_data:/app_data
 ```
 
-Recent message previews and avatars are preloaded into a bounded in-memory cache after startup. `CACHE_MAX_SIZE_MB`
-controls its size (default 128 MB). The cache is lost when the app restarts; full videos and documents are streamed on
-demand.
+`CACHE_MAX_SIZE_MB` sets the in-memory media cache limit per account (default 128 MiB). The cache holds previews and
+avatars until eviction or restart. The app streams full videos and documents on demand.
 
 ## Auto-read reliability
 
@@ -61,8 +61,9 @@ demand.
   workaround uses a private Telethon field; verify its behavior when upgrading Telethon.
 - Every 10 seconds, a background task checks Telegram's actual unread state in batches for explicitly enabled auto-read
   chats. It reads only those approved chats/topics, up to the message ID returned by the server. Text, bot, poll,
-  service-message, and AI rules are not expanded into blanket chat permissions. Inaccessible chats are skipped and
-  retried after five minutes; their rules are preserved rather than deleted.
+  service-message and AI rules only mark a message read when it is the latest message and the only unread one.
+  For regex and AI matches, the app checks that the message text still matches the text it classified.
+  It retries inaccessible chats after five minutes, then increases the delay up to an hour.
 - Transient read failures retain the newest pending message ID and retry with bounded exponential backoff. Telegram
   flood waits are respected.
 - Health includes the write-worker state and reconnect count. Structured logs identify message arrival, queued reads,
@@ -76,38 +77,18 @@ batched unread-state check is a safety net, not a hard delivery SLA during netwo
 Five-second checks were tested but triggered repeated `GetPeerDialogsRequest` flood waits; the ten-second interval
 avoids that observed steady-state limit.
 
-## TODO
+## Limitations and open reports
 
-- AI integration to make a summary on person and save it to db based on all messages (should save latest message which
-  it parsed and may be continued to save context notes)
-- AI integration to help with advice - ask LLM to give some advice on recent messages what to answer next with context.
-  For example being a lawyer or teacher or else based on prompt
-- AI integration to notify on liked and/or useful posts in channel. Every n hours read messages of previous 3 days and
-  find useful ones (might be based also on likes context) and rephrase them and put into feed channel with link to
-  original
-- AI integration to help find answer in chats - ask LLM on some prompt which will use all chat to find answer to some
-  question. Thats the tough one, but research may be done in some hours. This also might be used on several channels.
-  This require a lot of work
-- Support large quotes posts on frontend.
-- we save content in png/jpg from telegram -> but we actually may convert and use webp
-- I have to cache messages so I can use them to show in live updates what exactly message was deleted or reacted
-- Settings cards - have better UI/UX what do they do
-- Restyle user indication in sidebar. Switch between users easily in future
-- **Multi-tenancy Support:** we have to support multiple users
+- Animated custom emoji reactions can appear as static thumbnails or fallback text.
+- In a linked discussion group, **Autoreact** matches the sender Telegram shows for the message. If the sender is
+  the channel, select the channel in the group rule. Selecting an individual author only matches their own messages.
+- Reports of missed reactions in linked discussions, missed group reads, stale forum unread counts, slowdowns and
+  jumps when loading older messages still need a live reproduction.
 
-## Known bugs
+## Ideas
 
-- Animated custom emojis arent working
-- Reacts - not correctly done for posts in groupchat that are reposts from group. For example we have group and chat for
-  group. We have auto like for both group and main user of groupchat. Group message will be liked and user's groupchat
-  message will not be liked.
-
-### Bugs that perhaps fixed already
-
-- Certain groups autoread doesnt work
-- Autoreact - disabling - until reload wrong "dot" on card
-- performance issues after some time. seems i am throttled by telegram but not sure
-- Load pred messages fix in groups - wrong place of loads, slow, etc. On chats load actually load from the bottom even
-  with pictures. We know their max height so its fine
-- Reacts - some messages are not correctly shown that im the author of reaction
-- forums bug that it doesnt updates and shows unread messages even though in reality there is no msgs to read
+- Build a feed of useful channel posts with links to the originals.
+- Answer questions across chat histories, possibly with local models.
+- Improve long quotes, settings cards and the account sidebar.
+- Evaluate WebP for cached images and show message context for deletions and reactions.
+- Support separate web users with independent access to accounts.

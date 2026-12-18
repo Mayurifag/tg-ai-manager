@@ -17,8 +17,9 @@ from src.adapters.telegram.message_parser import MessageParser
 from src.adapters.telegram.query_errors import unavailable
 from src.adapters.telegram.recovering_client import RecoveringTelegramClient
 from src.adapters.telegram.stickers import StickerWorkspace
+from src.adapters.telegram.sticker_video import load_video_document
 from src.domain.errors import AccountChanged
-from src.domain.models import MediaContent
+from src.domain.models import MediaContent, SystemEvent
 from src.infrastructure.logging import get_logger
 from src.infrastructure.tasks import raise_if_cancelled, raise_if_task_stopped
 from src.infrastructure.telegram_queue import TelegramWriteQueue
@@ -42,7 +43,7 @@ class TelethonAdapter(ChatQueryOps, ForumOps, WriteOps, EventHandlers):
         self._source_session_string = session_string
         self.client = RecoveringTelegramClient(
             self.session, api_id, api_hash, flood_sleep_threshold=0
-        )  # type: ignore
+        )
 
         self._self_id: Optional[int] = None
         self._saved_account_id = saved_account_id
@@ -88,7 +89,6 @@ class TelethonAdapter(ChatQueryOps, ForumOps, WriteOps, EventHandlers):
             parser=self._parser,
             write_queue=self._write_queue,
             dispatch_fn=self._dispatch,
-            is_current=is_current,
         )
         EventHandlers.__init__(
             self,
@@ -146,7 +146,9 @@ class TelethonAdapter(ChatQueryOps, ForumOps, WriteOps, EventHandlers):
 
     async def _disconnect_retired_client(self) -> None:
         if self._retired and self.client.is_connected():
-            await self.client.disconnect()
+            closing = self.client.disconnect()
+            if closing is not None:
+                await closing
 
     async def _connect(self, *, is_current: Optional[Callable[[], bool]] = None):
         def still_current() -> bool:
@@ -159,31 +161,27 @@ class TelethonAdapter(ChatQueryOps, ForumOps, WriteOps, EventHandlers):
         if not still_current():
             return
 
-        try:
-            if not self.client.is_connected():
-                await self.client.connect()
-
+        self._is_connected_flag = False
+        if not self.client.is_connected():
+            await self.client.connect()
+        if not still_current():
+            return
+        await self._fetch_self_id(is_current=is_current)
+        if not still_current():
+            return
+        await self._write_queue.start()
+        if not still_current():
+            return
+        if self._event_handler_registered:
+            await self._invalidate_after_gap()
             if not still_current():
                 return
-            authorized = await self.client.is_user_authorized()
+            await self.client.catch_up()
             if not still_current():
                 return
-            if authorized:
-                await self._fetch_self_id(is_current=is_current)
-                if not still_current():
-                    return
-                self._is_connected_flag = True
-                await self._write_queue.start()
-                if not still_current():
-                    return
-                self._register_handlers()
-            else:
-                self._is_connected_flag = False
-                logger.warning("client_connected_but_unauthorized")
-        except Exception as e:
-            raise_if_task_stopped()
-            logger.error("connect_failed", category=type(e).__name__)
-            self._is_connected_flag = False
+        else:
+            self._register_handlers()
+        self._is_connected_flag = True
 
     async def _fetch_self_id(self, *, is_current: Optional[Callable[[], bool]] = None):
         """Cache the authenticated user ID for reaction parsing."""
@@ -197,13 +195,14 @@ class TelethonAdapter(ChatQueryOps, ForumOps, WriteOps, EventHandlers):
                 return
             if is_current is not None:
                 self._ensure_login_current(is_current)
-            if not me or type(me.id) is not int or me.id <= 0:
+            user_id = getattr(me, "id", None)
+            if type(user_id) is not int or user_id <= 0:
                 raise RuntimeError("Could not identify the Telegram account")
-            if self._saved_account_id is not None and me.id != self._saved_account_id:
+            if self._saved_account_id is not None and user_id != self._saved_account_id:
                 raise AccountChanged()
-            self._self_id = me.id
+            self._self_id = user_id
             self.self_profile = me
-            self._parser.self_id = me.id
+            self._parser.self_id = user_id
             logger.info("self_id_cached", user_id=self._self_id)
         except Exception as e:
             raise_if_task_stopped()
@@ -213,10 +212,16 @@ class TelethonAdapter(ChatQueryOps, ForumOps, WriteOps, EventHandlers):
     def _register_handlers(self):
         if not self._event_handler_registered:
             self.register_handlers(self.client)
+            self.client.on_reconnect = self._invalidate_after_gap
             self._event_handler_registered = True
+
+    async def _invalidate_after_gap(self) -> None:
+        self._media.invalidate_all_messages()
+        await self._dispatch(SystemEvent("resync_required", "", ""))
 
     def retire(self) -> None:
         self._retired = True
+        self.client.on_reconnect = None
         self.retire_writes()
         self.stickers.retire()
         # Quiesce writes and QR waits before any asynchronous teardown starts.
@@ -404,18 +409,13 @@ class TelethonAdapter(ChatQueryOps, ForumOps, WriteOps, EventHandlers):
     def get_qr_status(self) -> str:
         return self._qr_status
 
-    async def activate_login(
-        self,
-        session_string: str,
-        *,
-        is_current: Optional[Callable[[], bool]] = None,
-    ) -> None:
+    async def activate_login(self, session_string: str) -> None:
         """Enable account operations only after the login identity is persisted."""
-        self._ensure_login_current(is_current)
+        if self._retired:
+            raise AccountChanged()
         self._source_session_string = session_string
         self._saved_account_id = self._self_id
         await self._write_queue.start()
-        self._ensure_login_current(is_current)
         self._register_handlers()
         self._is_connected_flag = True
 
@@ -423,15 +423,20 @@ class TelethonAdapter(ChatQueryOps, ForumOps, WriteOps, EventHandlers):
         return self.session.save()
 
     async def can_selectively_read(
-        self, chat_id: int, topic_id: Optional[int], message_id: int
+        self,
+        chat_id: int,
+        topic_id: Optional[int],
+        message_id: int,
+        *,
+        classified_text: str | None = None,
     ) -> bool:
         try:
-            return await WriteOps.can_selectively_read(
-                self,
+            return await self._read_ops.can_selectively_read(
                 chat_id,
                 topic_id,
                 message_id,
                 is_current=lambda: not self._retired,
+                classified_text=classified_text,
             )
         except AccountChanged:
             raise
@@ -454,6 +459,9 @@ class TelethonAdapter(ChatQueryOps, ForumOps, WriteOps, EventHandlers):
 
     async def get_stream_document(self, chat_id: int, message_id: int) -> Any:
         return await self._media.get_document(chat_id, message_id)
+
+    async def get_sticker_source(self, chat_id: int, msg_id: int, document_id: int):
+        return await load_video_document(self._media, chat_id, msg_id, document_id)
 
     def stream_document(
         self, chat_id: int, message_id: int, document: Any, start: int, length: int

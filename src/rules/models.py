@@ -20,15 +20,16 @@ class Rule:
     config: Dict[str, Any] = field(default_factory=dict)
     created_at: datetime = field(default_factory=datetime.now)
     updated_at: datetime = field(default_factory=datetime.now)
-    chat_name: str | None = None
-    topic_name: str | None = None
-    missing_since: str | None = None
+    chat_name: str | None = field(default=None, compare=False)
+    topic_name: str | None = field(default=None, compare=False)
+    missing_since: str | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
 class ReadDecision:
     should_read: bool
     reason: str = ""
+    classified_text: str | None = None
 
 
 @dataclass(frozen=True)

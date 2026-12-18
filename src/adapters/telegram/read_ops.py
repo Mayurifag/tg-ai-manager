@@ -1,4 +1,5 @@
 import asyncio
+import math
 import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
@@ -6,7 +7,9 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 from telethon import errors, functions, types, utils
+from telethon.tl import patched
 
+from src.adapters.telegram.recovering_client import resolve_chat_peer
 from src.domain.errors import AccountChanged
 from src.domain.models import SystemEvent
 from src.infrastructure.logging import get_logger
@@ -40,12 +43,18 @@ class ReadNotConfirmed(RuntimeError):
         self.outcome = "false" if response is False else type(response).__name__
 
 
-def _read_retry_delay(error: Exception, attempt: int) -> int | None:
+def _read_retry_delay(
+    error: Exception | asyncio.CancelledError, attempt: int
+) -> int | None:
+    raise_if_task_stopped()
     if attempt >= MAX_READ_ATTEMPTS:
         return None
     if isinstance(error, (errors.FloodWaitError, errors.FloodPremiumWaitError)):
         return max(1, error.seconds)
-    if isinstance(error, (OSError, errors.ServerError, errors.TimedOutError)):
+    if isinstance(
+        error,
+        (asyncio.CancelledError, OSError, errors.ServerError, errors.TimedOutError),
+    ):
         return 2 ** (attempt - 1)
     return None
 
@@ -78,6 +87,7 @@ class ReadOps:
         self._delayed_automatic_reads = 0
         self._tasks: set[asyncio.Task[None]] = set()
         self._confirmed_reads: OrderedDict[ReadKey, int] = OrderedDict()
+        self._read_retry_at: dict[type, float] = {}
         self._closed = False
 
     async def mark_as_read(
@@ -117,6 +127,7 @@ class ReadOps:
         selective: bool,
         chat_name: str,
         topic_name: Optional[str],
+        classified_text: str | None = None,
     ) -> bool:
         """Queue a bounded automatic read separately from coalesced manual reads."""
         if self._closed:
@@ -138,11 +149,6 @@ class ReadOps:
             raise_if_task_stopped()
             if self._closed or not valid:
                 return
-            if selective:
-                allowed = await self.can_selectively_read(chat_id, topic_id, max_id)
-                raise_if_task_stopped()
-                if self._closed or not allowed:
-                    return
             # _send_mark_as_read revalidates after any network state lookup.
             sent = await self._send_mark_as_read(
                 chat_id,
@@ -153,6 +159,8 @@ class ReadOps:
                 chat_name=chat_name,
                 topic_name=topic_name,
                 queue_seconds=queue_seconds,
+                selective=selective,
+                classified_text=classified_text,
             )
             if not sent:
                 return
@@ -180,7 +188,7 @@ class ReadOps:
             attempts += 1
             try:
                 await _run_queued_read(perform, name="queued_automatic_read")
-            except Exception as error:
+            except (Exception, asyncio.CancelledError) as error:
                 delay = _read_retry_delay(error, attempts)
                 if (
                     attempts == 1
@@ -225,6 +233,7 @@ class ReadOps:
         message_id: int,
         *,
         is_current: Optional[Callable[[], bool]] = None,
+        classified_text: str | None = None,
     ) -> bool:
         """Fail closed unless server state identifies this as the sole unread top message."""
 
@@ -234,7 +243,12 @@ class ReadOps:
                 raise AccountChanged()
 
         check()
-        _, state = await self._scope_unread_state(chat_id, topic_id, check=check)
+        state = await self._scope_unread_state(
+            chat_id,
+            topic_id,
+            check=check,
+            classified_text=classified_text,
+        )
         check()
         if state is None:
             return False
@@ -246,10 +260,15 @@ class ReadOps:
         )
 
     async def _scope_unread_state(
-        self, chat_id: int, topic_id: Optional[int], *, check: Callable[[], None]
-    ) -> tuple[Any, Optional[tuple[int, int, int]]]:
+        self,
+        chat_id: int,
+        topic_id: Optional[int],
+        *,
+        check: Callable[[], None],
+        classified_text: str | None = None,
+    ) -> tuple[int, int, int] | None:
         check()
-        peer = await self.client.get_input_entity(chat_id)
+        peer = await resolve_chat_peer(self.client, chat_id)
         check()
         if topic_id is None:
             result = await self.client(
@@ -273,18 +292,29 @@ class ReadOps:
             matches = [topic for topic in result.topics if topic.id == topic_id]
         check()
         if len(matches) != 1:
-            return peer, None
+            return None
         state = matches[0]
         read_through = getattr(state, "read_inbox_max_id", None)
         unread_count = getattr(state, "unread_count", None)
         top_message = getattr(state, "top_message", None)
         check()
-        if any(
-            type(value) is not int or value < 0
-            for value in (read_through, unread_count, top_message)
+        if (
+            type(read_through) is not int
+            or type(unread_count) is not int
+            or type(top_message) is not int
+            or min(read_through, unread_count, top_message) < 0
         ):
-            return peer, None
-        return peer, (read_through, unread_count, top_message)
+            return None
+        if classified_text is not None and not any(
+            isinstance(message, patched.Message)
+            and message.id == top_message
+            and message.chat_id == chat_id
+            and not message.out
+            and message.message == classified_text
+            for message in result.messages
+        ):
+            return None
+        return read_through, unread_count, top_message
 
     def _merge_pending(
         self, existing: Optional[PendingRead], max_id: Optional[int]
@@ -340,7 +370,10 @@ class ReadOps:
             self._report_manual_failure(key, self._pending.pop(key), error)
 
     def _report_manual_failure(
-        self, key: ReadKey, pending: PendingRead, error: Exception
+        self,
+        key: ReadKey,
+        pending: PendingRead,
+        error: Exception | asyncio.CancelledError,
     ) -> None:
         logger.warning(
             "manual_read_failed",
@@ -370,24 +403,20 @@ class ReadOps:
             queue_seconds=round(time.monotonic() - pending.queued_at, 3),
         )
         try:
-            if pending.max_id is None:
-                _, state = await self._scope_unread_state(
+            max_id = pending.max_id
+            if max_id is None:
+                state = await self._scope_unread_state(
                     *key, check=raise_if_task_stopped
                 )
                 if state is None:
                     raise LookupError("Telegram did not return a read bound")
-                pending = PendingRead(state[2], pending.queued_at)
-            if pending.max_id > 0:
-                await self._send_mark_as_read(*key, pending.max_id)
+                max_id = state[2]
+                pending = PendingRead(max_id, pending.queued_at)
+            if max_id > 0:
+                await self._send_mark_as_read(*key, max_id)
             else:
-                self._emit_read(key, pending.max_id, "manual")
-        except asyncio.CancelledError:
-            raise_if_task_stopped()
-            self._report_manual_failure(
-                key, pending, ConnectionError("Read interrupted")
-            )
-        except Exception as error:
-            raise_if_task_stopped()
+                self._emit_read(key, max_id, "manual")
+        except (Exception, asyncio.CancelledError) as error:
             delay = _read_retry_delay(error, attempt)
             if delay is not None:
                 self._start_task(
@@ -409,6 +438,31 @@ class ReadOps:
         self._active_keys.clear()
         self._confirmed_reads.clear()
 
+    async def _send_read_request(self, peer, topic_id, max_id, origin):
+        if topic_id is not None:
+            request = functions.messages.ReadDiscussionRequest(peer, topic_id, max_id)
+        elif isinstance(
+            peer, (types.InputPeerChannel, types.InputPeerChannelFromMessage)
+        ):
+            request = functions.channels.ReadHistoryRequest(
+                utils.get_input_channel(peer), max_id
+            )
+        else:
+            request = functions.messages.ReadHistoryRequest(peer, max_id)
+
+        remaining = self._read_retry_at.get(type(request), 0) - time.monotonic()
+        if remaining > 0:
+            raise errors.FloodWaitError(request, capture=math.ceil(remaining))
+        try:
+            if origin == "automatic":
+                return await self.client.send_once(request)
+            return await self.client(request)
+        except (errors.FloodWaitError, errors.FloodPremiumWaitError) as error:
+            self._read_retry_at[type(request)] = time.monotonic() + max(
+                1, error.seconds
+            )
+            raise
+
     async def _send_mark_as_read(
         self,
         chat_id: int,
@@ -420,14 +474,20 @@ class ReadOps:
         chat_name: Optional[str] = None,
         topic_name: Optional[str] = None,
         queue_seconds: Optional[float] = None,
+        selective: bool = False,
+        classified_text: str | None = None,
     ) -> bool:
         started = time.monotonic()
         try:
             raise_if_task_stopped()
             if self._closed:
                 return False
-            input_peer = await self.client.get_input_entity(chat_id)
+            input_peer = await resolve_chat_peer(self.client, chat_id)
             raise_if_task_stopped()
+            if selective and not await self.can_selectively_read(
+                chat_id, topic_id, max_id, classified_text=classified_text
+            ):
+                return False
             # Peer resolution may suspend long enough for the account or rule
             # to change after the earlier check.
             if self._closed:
@@ -437,16 +497,7 @@ class ReadOps:
                 raise_if_task_stopped()
                 if self._closed or not valid:
                     return False
-            if topic_id is None:
-                result = await self.client.send_read_acknowledge(
-                    input_peer, max_id=max_id
-                )
-            else:
-                result = await self.client(
-                    functions.messages.ReadDiscussionRequest(
-                        peer=input_peer, msg_id=topic_id, read_max_id=max_id
-                    )
-                )
+            result = await self._send_read_request(input_peer, topic_id, max_id, origin)
             raise_if_task_stopped()
             applied = result is True or (
                 topic_id is None and isinstance(result, types.messages.AffectedMessages)
@@ -455,7 +506,7 @@ class ReadOps:
                 if result is not False:
                     raise ReadNotConfirmed(response=result)
                 async with asyncio.timeout(POST_READ_UPDATE_TIMEOUT):
-                    _, state = await self._scope_unread_state(
+                    state = await self._scope_unread_state(
                         chat_id, topic_id, check=raise_if_task_stopped
                     )
                 if state is None or state[0] < max_id:

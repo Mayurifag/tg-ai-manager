@@ -2,6 +2,7 @@ import asyncio
 from collections.abc import Awaitable, Callable
 
 from src.infrastructure.logging import get_logger
+from src.infrastructure.tasks import raise_if_cancelled
 
 logger = get_logger(__name__)
 
@@ -104,8 +105,7 @@ class TelegramWriteQueue:
             try:
                 await coro_fn()
             except asyncio.CancelledError:
-                if asyncio.current_task().cancelling():
-                    raise
+                raise_if_cancelled()
                 logger.warning("write_queue_operation_cancelled")
             except Exception as e:
                 logger.error("write_queue_operation_failed", category=type(e).__name__)

@@ -3,16 +3,16 @@ import secrets
 import time
 from dataclasses import dataclass
 
-from quart import Blueprint, current_app, redirect, render_template, request
+from quart import Blueprint, redirect, render_template
 
 from src.adapters.telegram import TelethonAdapter
 from src.application.chat_snapshots import ChatSnapshotExpired
 from src.application.interactors import CHAT_PAGE_SIZE
-from src.container import account_prefix
+from src.container import account_prefix, get_app
 from src.domain.errors import AccountChanged, TelegramUnavailable
 from src.domain.models import Chat
 from src.web.account_runtime import AccountRuntime
-from src.requests import BadRequest, query_values
+from src.requests import BadRequest, query_values, request
 from src.infrastructure.logging import get_logger
 
 accounts_bp = Blueprint("accounts", __name__)
@@ -59,7 +59,7 @@ def account_options(app):
 
 @accounts_bp.get("/accounts/add")
 async def add():
-    app = current_app._get_current_object()
+    app = get_app()
     async with app.login_lock:
         if app.shutdown_event.is_set():
             return "Application is shutting down", 503
@@ -79,7 +79,7 @@ async def home():
 
 @accounts_bp.get("/accounts/all")
 async def feed():
-    app = current_app._get_current_object()
+    app = get_app()
     try:
         params = query_values({"page", "fragment", "refresh", "through", "snapshot"})
         raw_page = params.get("page", "1")

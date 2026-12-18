@@ -1,9 +1,10 @@
 import asyncio
 
-from quart import Blueprint, current_app, jsonify
+from quart import Blueprint, jsonify
 from redis.asyncio import Redis
 
 from src.config import get_settings
+from src.container import current_app
 from src.infrastructure.tasks import run_with_task_deadline
 
 health_bp = Blueprint("health", __name__)

@@ -1,4 +1,4 @@
-.PHONY: all up up-prod down logs clean ci format
+.PHONY: all up up-prod preview preview-stop down logs clean ci format workflow-lint
 
 # Default target
 all: up
@@ -6,6 +6,12 @@ all: up
 # Start the full stack (App + Valkey) with live rebuilds
 up:
 	docker compose up --build
+
+preview:
+	docker compose -p tg-ai-manager-preview -f compose.preview.yml up --build
+
+preview-stop:
+	docker compose -p tg-ai-manager-preview -f compose.preview.yml down
 
 # Run the production image from registry
 # - Pulls latest image
@@ -30,6 +36,9 @@ logs:
 # Clean up artifacts (optional)
 clean:
 	rm -rf __pycache__
+
+workflow-lint:
+	go run actionlint.kjanat.dev/cmd/actionlint@v1.17.1 .github/workflows/*.yml
 
 ci:
 	uv run --no-sync ruff format --check

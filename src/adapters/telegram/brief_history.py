@@ -4,6 +4,7 @@ from collections.abc import Awaitable, Callable
 from telethon import types, utils
 
 from src.adapters.telegram.query_errors import unavailable
+from src.adapters.telethon_mappers import local_reply_id
 from src.domain.errors import TelegramUnavailable
 from src.domain.models import BriefMessage
 from src.infrastructure.tasks import raise_if_cancelled
@@ -75,17 +76,12 @@ class BriefHistory:
         return peer is not None and utils.get_peer_id(peer) == self.peer.user_id
 
     def _text(self, message) -> BriefMessage:
-        reply = message.reply_to
-        reply_peer = getattr(reply, "reply_to_peer_id", None)
-        local_reply = (
-            reply_peer is None or utils.get_peer_id(reply_peer) == self.peer.user_id
-        )
         return BriefMessage(
             message.id,
             message.date,
             message.message or "",
             bool(message.out),
-            getattr(reply, "reply_to_msg_id", None) if local_reply else None,
+            local_reply_id(message),
             message.fwd_from is not None,
             message.media is not None
             and not isinstance(message.media, types.MessageMediaEmpty),

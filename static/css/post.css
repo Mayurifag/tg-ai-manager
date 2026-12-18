@@ -93,6 +93,12 @@
   background: transparent;
   cursor: zoom-in;
 }
+.media-preview-frame:has(> video) {
+  background: transparent;
+}
+.media-preview-frame:has(> [data-round]) {
+  aspect-ratio: 1;
+}
 .media-preview-frame > .media-image-button,
 .media-preview-frame > .message-video {
   width: 100%;
@@ -135,6 +141,18 @@
 video.message-sticker {
   aspect-ratio: 1;
   object-fit: contain;
+}
+.video-sticker-art {
+  display: grid;
+  place-items: center;
+  max-width: 100%;
+}
+.video-sticker-art > * {
+  grid-area: 1 / 1;
+}
+.video-sticker-art > video[poster] + span,
+.video-sticker-art > video[data-frame] + span {
+  visibility: hidden;
 }
 .sticker-pack-content {
   width: min(92vw, 560px);

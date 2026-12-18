@@ -1,0 +1,37 @@
+services:
+  app:
+    build:
+      context: .
+      dockerfile: docker/dev.Dockerfile
+    environment:
+      TG_API_ID: ${TG_API_ID:?Set TG_API_ID in .env}
+      TG_API_HASH: ${TG_API_HASH:?Set TG_API_HASH in .env}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      DB_PATH: /preview/data.db
+      MANUAL_ONLY: "true"
+    ports:
+      - "127.0.0.1:14873:8000"
+    volumes:
+      - ./src:/app/src:ro
+      - ./static:/app/static:ro
+      - ./migrations:/app/migrations:ro
+      - ./alembic.ini:/app/alembic.ini:ro
+      - accounts:/preview
+    depends_on:
+      valkey:
+        condition: service_healthy
+
+  valkey:
+    extends:
+      file: docker-compose.yml
+      service: valkey
+    container_name: tg_ai_manager_preview_valkey
+    restart: "no"
+    volumes:
+      - history:/data
+
+volumes:
+  accounts:
+  history:

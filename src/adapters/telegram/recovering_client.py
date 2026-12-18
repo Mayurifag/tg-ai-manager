@@ -1,11 +1,23 @@
 import asyncio
+from collections.abc import Awaitable, Callable
+from typing import cast
 
-from telethon import TelegramClient, utils
+from telethon import TelegramClient, types, utils
 from telethon.extensions.messagepacker import MessagePacker
 
 from src.infrastructure.logging import get_logger
+from src.infrastructure.tasks import raise_if_cancelled
 
 logger = get_logger(__name__)
+
+
+async def resolve_chat_peer(client, chat_id: int):
+    peer = await client.get_input_entity(utils.get_peer(chat_id))
+    if isinstance(peer, types.InputPeerSelf):
+        peer = await client.get_me(input_peer=True)
+    if not peer or utils.get_peer_id(peer) != chat_id:
+        raise LookupError("Telegram resolved a different chat")
+    return peer
 
 
 class _WriteAwarePacker(MessagePacker):
@@ -35,6 +47,7 @@ class RecoveringTelegramClient(TelegramClient):
     """
 
     reconnect_count = 0
+    on_reconnect: Callable[[], Awaitable[None]] | None = None
 
     async def send_once(self, request):
         # See WORKAROUNDS-ADR.md: the regular RPC path and sender both retry.
@@ -43,13 +56,12 @@ class RecoveringTelegramClient(TelegramClient):
             raise ConnectionError("Telegram write transport unavailable")
         await request.resolve(self, utils)
         request._send_once = True
-        future = sender.send(request)
+        future = cast(asyncio.Future, sender.send(request))
         try:
             async with asyncio.timeout(15):
                 return await future
         except asyncio.CancelledError as error:
-            if asyncio.current_task().cancelling():
-                raise
+            raise_if_cancelled()
             # The sender cancels request futures on disconnect without
             # canceling the queue worker itself.
             raise ConnectionError("Telegram write interrupted") from error
@@ -64,7 +76,13 @@ class RecoveringTelegramClient(TelegramClient):
                 self._sender._send_queue = _WriteAwarePacker(
                     self._sender._state, self._sender._loggers
                 )
-        await super().connect()
+        try:
+            await super().connect()
+        except BaseException:
+            closing = self.disconnect()
+            if closing is not None:
+                await closing
+            raise
 
     async def _handle_auto_reconnect(self) -> None:
         self._sender._ping = None
@@ -74,3 +92,5 @@ class RecoveringTelegramClient(TelegramClient):
         # Telethon's default callback returns before its catch_up() code.
         # Schedule getDifference using the update state retained in memory.
         await self.catch_up()
+        if self.on_reconnect:
+            await self.on_reconnect()

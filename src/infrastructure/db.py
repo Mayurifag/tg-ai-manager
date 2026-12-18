@@ -1,11 +1,13 @@
 import sqlite3
 import asyncio
 import threading
+from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import Callable, Iterator, TypeVar
+from typing import TypeVar
 
 T = TypeVar("T")
+CommitAction = Callable[[], Awaitable[None]]
 _cancelled_operation: ContextVar[threading.Event | None] = ContextVar(
     "sqlite_cancelled_operation", default=None
 )
@@ -40,6 +42,24 @@ class BaseSqliteRepository:
                     raise _CancelledTransaction()
         finally:
             conn.close()
+
+    async def _write(
+        self, write: Callable[[], bool], on_commit: CommitAction | None
+    ) -> bool:
+        if on_commit is None:
+            return await self._execute(write)
+        committed = False
+
+        def run():
+            nonlocal committed
+            committed = write()
+            return committed
+
+        try:
+            return await self._execute(run)
+        finally:
+            if committed:
+                await on_commit()
 
     async def _execute(self, func: Callable[[], T]) -> T:
         """Run off-loop and wait for rollback before returning cancellation.

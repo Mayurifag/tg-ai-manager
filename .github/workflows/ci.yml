@@ -52,7 +52,7 @@ jobs:
     runs-on: ubuntu-latest
     concurrency:
       group: production-publish
-      cancel-in-progress: false
+      queue: max
     permissions:
       contents: read
       packages: write
@@ -75,6 +75,40 @@ jobs:
           git-crypt unlock
           git-crypt status -e
           python3 -c 'from src.ai.prompts import load_prompts; load_prompts()'
+
+      - name: Read Watchtower targets
+        id: watchtower
+        shell: bash
+        env:
+          TARGETS: ${{ secrets.WATCHTOWER_TARGETS }}
+          URLS: ${{ secrets.WATCHTOWER_URLS }}
+          TOKENS: ${{ secrets.WATCHTOWER_TOKENS }}
+        run: |
+          if [[ -n "$TARGETS" ]]; then
+            mapfile -t pair < <(printf '%s' "${TARGETS//$'\r\n'/$'\n'}")
+            if [[ ${#pair[@]} != 2 ]]; then
+              echo "::error::Expected two lines in Watchtower targets"
+              exit 1
+            fi
+            URLS=${pair[0]}
+            TOKENS=${pair[1]}
+          else
+            URLS=${URLS%$'\n'}
+            TOKENS=${TOKENS%$'\n'}
+            URLS=${URLS%$'\r'}
+            TOKENS=${TOKENS%$'\r'}
+          fi
+          read -r -a urls <<< "$URLS"
+          read -r -a tokens <<< "$TOKENS"
+          if [[ "$URLS$TOKENS" == *[$'\r\n']* || ${#urls[@]} == 0 ||
+                ( ${#tokens[@]} != 1 && ${#tokens[@]} != "${#urls[@]}" ) ]]; then
+            echo "::error::Expected Watchtower URLs and one token or one token per URL"
+            exit 1
+          fi
+          for value in "${urls[@]}" "${tokens[@]}"; do
+            printf '::add-mask::%s\n' "${value//%/%25}"
+          done
+          printf 'urls=%s\ntokens=%s\n' "$URLS" "$TOKENS" >> "$GITHUB_OUTPUT"
 
       - name: Log in to the Container registry
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -140,5 +174,5 @@ jobs:
         if: steps.promote.outputs.promoted == 'true'
         uses: Mayurifag/multiple-watchtowers-update-action@6a98d6c7f807abecc82a358bb69978157077fee4
         with:
-          watchtower-urls: ${{ secrets.WATCHTOWER_URLS }}
-          watchtower-tokens: ${{ secrets.WATCHTOWER_TOKENS }}
+          watchtower-urls: ${{ steps.watchtower.outputs.urls }}
+          watchtower-tokens: ${{ steps.watchtower.outputs.tokens }}

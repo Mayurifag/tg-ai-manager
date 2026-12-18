@@ -22,6 +22,20 @@ class User:
 
     # AI configuration
     ai_prompt: Optional[str] = None
+    auto_install_video_packs: bool = True
+
+    @property
+    def automation_policy(self):
+        return (
+            self.id,
+            self.telegram_id,
+            self.session_string,
+            self.autoread_service_messages,
+            self.autoread_polls,
+            self.autoread_bots,
+            self.autoread_regex,
+            self.ai_prompt,
+        )
 
     def is_authenticated(self) -> bool:
         return bool(self.session_string)

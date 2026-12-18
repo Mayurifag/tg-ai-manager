@@ -12,7 +12,7 @@ from src.ai.gemini import GeminiJSON
 from src.brief.drafts import draft_batches, draft_context, valid_text
 from src.brief.profile import PROFILE_FIELDS
 from src.brief.scan import BriefUnavailable, TelegramReadCoolingDown, run_scan
-from src.brief.store import EMPTY_SCAN, scan_cooldown_remaining
+from src.brief.store import EMPTY_SCAN, ScanOutdated, scan_cooldown_remaining
 from src.config import get_settings
 from src.container import get_account
 from src.domain.errors import AccountChanged, TelegramUnavailable
@@ -47,7 +47,7 @@ async def invalid_brief_request(error):
     return jsonify({"error": str(error)}), 400
 
 
-def brief_scope(chat_id: int):
+def gemini_scope():
     app = get_account()
     adapter = getattr(request, "_account_adapter", None)
     if adapter is None:
@@ -70,6 +70,11 @@ def brief_scope(chat_id: int):
             raise AccountChanged()
 
     check()
+    return app, adapter, account_id, check
+
+
+def brief_scope(chat_id: int):
+    app, adapter, account_id, check = gemini_scope()
     if chat_id == account_id:
         abort(404)
     return app, adapter, (account_id, chat_id), check
@@ -172,7 +177,7 @@ async def verify_profile_chat(app, adapter, scope, check):
 
 
 @asynccontextmanager
-async def brief_gemini(app, account_id, check):
+async def account_gemini(app, account_id, check):
     async with asyncio.timeout(35), app.brief_ai_lock:
         check()
         check_gemini_cooldown(app, account_id)
@@ -189,7 +194,7 @@ async def brief_gemini(app, account_id, check):
         try:
             client = GeminiJSON(api_key, model, timeout_ms=25_000)
             yield client
-        except AccountChanged:
+        except AccountChanged, ScanOutdated:
             raise
         except Exception as error:
             check()
@@ -264,7 +269,7 @@ async def suggest_replies(chat_id):
         async with record_telegram_flood_wait(app, scope, check):
             history = await open_history(app, adapter, scope, check)
             async with asyncio.timeout(20):
-                context = await draft_context(history, None)
+                context = await draft_context(history)
     except TimeoutError:
         check()
         raise BriefUnavailable("Telegram did not respond. Try again.") from None
@@ -284,7 +289,7 @@ async def suggest_replies(chat_id):
     drafts = None
     facts = {}
     try:
-        async with brief_gemini(app, scope[0], check) as gemini:
+        async with account_gemini(app, scope[0], check) as gemini:
             facts = await read_facts()
             if facts:
                 context["current_facts"] = list(facts.values())
@@ -394,7 +399,7 @@ async def scan(chat_id):
                 app.brief_store,
                 scope,
                 history,
-                lambda: brief_gemini(app, scope[0], check),
+                lambda: account_gemini(app, scope[0], check),
                 app.login_lock,
                 check,
                 lambda: app.events.notify_brief_cooldown(chat_id),

@@ -11,6 +11,7 @@ _PROMPT_PATH = Path(__file__).with_name("prompts.toml")
 _PROMPT_NAMES = {
     "classification",
     "classification_additional_prefix",
+    "decisions_ad",
     "extraction",
     "extraction_retry",
     "reply",
@@ -18,6 +19,7 @@ _PROMPT_NAMES = {
     "reply_mixed_language",
     "reply_mixed_language_retry",
     "reply_unguided",
+    "voice_polish",
 }
 
 

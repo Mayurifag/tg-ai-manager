@@ -1,14 +1,28 @@
 from collections import defaultdict
 
-from telethon import functions as api, types as tl, utils
+from telethon import functions as api, types as tl
 
-from src.adapters.telegram.sticker_catalog import belongs, pack_ref, require_owned
+from src.adapters.telegram.sticker_catalog import (
+    belongs,
+    pack_ref,
+    require_owned,
+    sticker_ref,
+)
 from src.adapters.telegram.sticker_rpc import (
     FILE_REFERENCE_ERRORS,
     StickerError,
     Uncertain,
     rpc_error,
 )
+
+
+async def _confirm_change(verify, message):
+    try:
+        if await verify():
+            return
+    except StickerError as error:
+        raise Uncertain(message) from error
+    raise Uncertain(message)
 
 
 class StickerEdits:
@@ -20,21 +34,17 @@ class StickerEdits:
         async def installed():
             return any(p.id == pack.id for p in await self.catalog.installed())
 
-        if not await installed():
-            result = await self.rpc.write(
-                op,
-                api.messages.InstallStickerSetRequest(pack_ref(pack), False),
-                reconcile=installed,
-            )
-            if isinstance(result, tl.messages.StickerSetInstallResultArchive):
-                op.result["archived"] = [item.set.title for item in result.sets]
-        try:
-            if await installed():
-                return
-        except StickerError:
-            pass
-        raise Uncertain(
-            "Could not confirm that the destination is installed. The original was not uninstalled."
+        if await installed():
+            return
+        result = await self.rpc.write(
+            op,
+            api.messages.InstallStickerSetRequest(pack_ref(pack), False),
+            reconcile=installed,
+        )
+        if isinstance(result, tl.messages.StickerSetInstallResultArchive):
+            op.result["archived"] = [item.set.title for item in result.sets]
+        await _confirm_change(
+            installed, "Could not confirm the pack installation in Telegram."
         )
 
     async def uninstall(self, op, sources, guard=None):
@@ -56,10 +66,10 @@ class StickerEdits:
                 reconcile=verify,
                 guard=guard,
             )
-            if not await verify():
-                raise Uncertain(
-                    "Not all selected packs could be confirmed uninstalled. Refresh the installed list."
-                )
+            await _confirm_change(
+                verify,
+                "Not all selected packs could be confirmed uninstalled. Refresh the installed list.",
+            )
         op.message = f"Uninstalled {len(packs)} packs. No stickers were deleted."
 
     async def install(self, op, source):
@@ -88,8 +98,7 @@ class StickerEdits:
         async def current():
             if source == "installed":
                 return [p.id for p in await self.catalog.installed()], None
-            collection = await self.catalog.load(source)
-            require_owned(collection)
+            collection = require_owned(await self.catalog.load(source))
             return list(collection.docs), collection
 
         async def guard():
@@ -108,7 +117,7 @@ class StickerEdits:
         if order == before:
             op.message = "Order unchanged."
             return
-        if source == "installed":
+        if collection is None:
             request = api.messages.ReorderStickerSetsRequest(order)
         else:
             expected = before.copy()
@@ -122,16 +131,16 @@ class StickerEdits:
                     "This sticker does not belong to the selected owned pack."
                 )
             request = api.stickers.ChangeStickerPositionRequest(
-                utils.get_input_document(doc), order.index(moved)
+                sticker_ref(doc), order.index(moved)
             )
         try:
             await self.rpc.write(op, request, reconcile=verify, guard=guard)
         except FILE_REFERENCE_ERRORS as error:
             raise rpc_error(error) from error
-        if not await verify():
-            raise Uncertain(
-                "The new order could not be confirmed. Refreshed the list from Telegram."
-            )
+        await _confirm_change(
+            verify,
+            "The new order could not be confirmed. Refresh the list from Telegram.",
+        )
         op.message = "Order saved to Telegram."
 
     async def edit(self, op, action, entries):
@@ -187,7 +196,7 @@ class StickerEdits:
                         if present:
                             raise StickerError("Sticker is no longer available.")
                         break
-                    ref = utils.get_input_document(doc)
+                    ref = sticker_ref(doc)
                     request = {
                         "remove": lambda: api.stickers.RemoveStickerFromSetRequest(ref),
                         "forget": lambda: api.messages.SaveRecentStickerRequest(

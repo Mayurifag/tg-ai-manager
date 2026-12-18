@@ -1,5 +1,6 @@
 import asyncio
 from collections import Counter
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import date
 import re
@@ -28,10 +29,6 @@ UPDATE_KINDS = {"asserted", "plan", "event", "resolved"}
 MAX_FACTS = 24
 MAX_QUOTE = 180
 SERVER_RETRY_DELAYS = (1.0, 2.0)
-
-
-class _SourceQuoteMismatch(ValueError):
-    pass
 
 
 @dataclass(frozen=True)
@@ -122,7 +119,7 @@ def _source_quote(value, source_text: str, anchor) -> str:
     if not isinstance(value, str) or not valid_text(value, len(value)):
         raise ValueError("Invalid source quote")
     if value not in source_text:
-        raise _SourceQuoteMismatch("Source quote does not match")
+        raise ValueError("Source quote does not match")
     if len(value) <= MAX_QUOTE:
         return value
     value = value.strip()
@@ -138,7 +135,12 @@ def _source_quote(value, source_text: str, anchor) -> str:
 
 
 async def extract(
-    gemini, messages: list[dict], context: list[dict], prior: list[dict]
+    gemini,
+    messages: list[dict],
+    context: list[dict],
+    prior: list[dict],
+    *,
+    check_retry: Callable[[], Awaitable[None]] | None = None,
 ) -> list[Fact]:
     fresh = {m["id"]: m for m in messages}
     prior_by_id = {row["id"]: row for row in prior}
@@ -165,9 +167,11 @@ async def extract(
             except APIError as error:
                 if not 500 <= error.code < 600:
                     raise
-                await asyncio.sleep(delay)
             except httpx2.TimeoutException:
-                await asyncio.sleep(delay)
+                pass
+            await asyncio.sleep(delay)
+            if check_retry is not None:
+                await check_retry()
         return await request()
 
     instruction = prompt("extraction")
@@ -177,14 +181,14 @@ async def extract(
         )
     except ValueError as error:
         retry = prompt("extraction_retry").format(reason=str(error))
+        if check_retry is not None:
+            await check_retry()
         return _facts_from_result(
             await generate(instruction + retry),
             fresh,
             prior_by_id,
             supplied,
-            omit_invalid_fields=True,
-            omit_unanchored=True,
-            omit_invalid_replacements=True,
+            after_retry=True,
         )
 
 
@@ -194,9 +198,7 @@ def _facts_from_result(
     prior_by_id: dict[int, dict],
     supplied: dict[int, dict],
     *,
-    omit_invalid_fields: bool = False,
-    omit_unanchored: bool = False,
-    omit_invalid_replacements: bool = False,
+    after_retry: bool = False,
 ) -> list[Fact]:
     if not isinstance(result, list) or len(result) > MAX_FACTS:
         raise ValueError("Invalid fact list")
@@ -229,7 +231,7 @@ def _facts_from_result(
             or not _key(item["value_key"])
             or not valid_text(item["text"], 360)
         ):
-            if omit_invalid_fields:
+            if after_retry:
                 continue
             raise ValueError("Invalid fact fields")
         sources = item["sources"]
@@ -261,7 +263,7 @@ def _facts_from_result(
         source_last = max(evidence)
         primary = fresh.get(source_last)
         if primary is None or (primary["forwarded"] and kind != "forwarded"):
-            if omit_unanchored:
+            if after_retry:
                 continue
             raise ValueError("Fact lacks a valid new primary source")
         slot = item["slot"]
@@ -312,7 +314,7 @@ def _facts_from_result(
             and prior_by_id[id]["subject"] == subject
         ]
         if len(valid_replacements) != len(replaces):
-            if not omit_invalid_replacements:
+            if not after_retry:
                 raise ValueError(
                     "Fact replacement has a different scope or no newer source"
                 )

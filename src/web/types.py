@@ -1,11 +1,16 @@
 from quart import Quart, request, send_from_directory
 import asyncio
 import mimetypes
+from typing import TYPE_CHECKING
 
+from src.application.chat_snapshots import ChatSnapshots
 from src.brief.store import BriefStore
 from src.users.sqlite_repo import SqliteUserRepository
 from src.web.account_runtime import AccountRuntime
 from src.requests import ValidatedJSONProvider, ValidatedRequest
+
+if TYPE_CHECKING:
+    from src.web.routes.accounts import CombinedSnapshot
 
 
 class TypedQuart(Quart):
@@ -15,7 +20,7 @@ class TypedQuart(Quart):
 
     async def send_static_file(self, filename: str):
         version = self.asset_versions.get(filename)
-        if version is None:
+        if version is None or self.static_folder is None:
             return await super().send_static_file(filename)
         compressed = request.accept_encodings.best_match(["gzip", "identity"]) == "gzip"
         immutable = request.args.get("t") == version
@@ -100,6 +105,7 @@ class TypedQuart(Quart):
             self._shutdown_inflight = None
 
     accounts: dict[int, AccountRuntime]
+    combined_snapshots: ChatSnapshots[CombinedSnapshot]
     saved_account_labels: dict[int, str | None]
     pending_account_id: int | None
     user_repo: SqliteUserRepository
@@ -111,4 +117,3 @@ class TypedQuart(Quart):
     _startup_unwinding: bool
     _shutdown_started: bool
     _shutdown_inflight: asyncio.Future[str] | None
-    shutdown_event: asyncio.Event

@@ -1,12 +1,18 @@
 import re
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional, cast
 
 import regex
-from quart import Request, request
+from quart import Request, request as request_proxy
 from quart.json.provider import DefaultJSONProvider
 
 from src.domain.errors import AccountChanged
 from src.infrastructure.json_data import load_json
+
+if TYPE_CHECKING:
+    from src.adapters.telegram import TelethonAdapter
+    from src.adapters.telegram.write_ops import PendingMessage
+    from src.web.account_runtime import AccountRuntime
+    from src.web.routes.accounts import CombinedScope
 
 
 class BadRequest(ValueError):
@@ -19,6 +25,13 @@ def require_account_token(adapter) -> None:
 
 
 class ValidatedRequest(Request):
+    _account_scope: AccountRuntime
+    _account_adapter: TelethonAdapter
+    _account_mutation_lock: bool
+    _combined_account_snapshot: CombinedScope
+    _login_page_check: Callable[[], None]
+    _message_delivery: PendingMessage
+
     async def get_json(
         self, force: bool = False, silent: bool = False, cache: bool = True
     ) -> Any:
@@ -30,14 +43,17 @@ class ValidatedRequest(Request):
             return self.on_json_loading_failed(error)
 
 
+request = cast(ValidatedRequest, request_proxy)
+
+
 def _reject_request_constant(_value: str) -> None:
     raise ValueError("Invalid JSON numeric constant")
 
 
 class ValidatedJSONProvider(DefaultJSONProvider):
-    def loads(self, value, **kwargs):
+    def loads(self, s: str | bytes, **kwargs):
         kwargs.setdefault("parse_constant", _reject_request_constant)
-        return load_json(value, **kwargs)
+        return load_json(s, **kwargs)
 
 
 async def optional_empty_json_body() -> None:
@@ -100,6 +116,7 @@ def bool_value(data: dict[str, Any], key: str) -> bool:
 def parse_settings(data: Any) -> dict[str, Any]:
     values = require_body(data)
     bool_fields = {
+        "auto_install_video_packs",
         "autoread_service_messages",
         "autoread_polls",
         "debug_mode",
@@ -124,8 +141,8 @@ def parse_settings(data: Any) -> dict[str, Any]:
             raise BadRequest(f"Invalid {key}")
     if values.get("autoread_regex"):
         try:
-            regex.compile(values["autoread_regex"], regex.VERSION0)
-        except (regex.error, RecursionError) as exc:
+            regex.compile(values["autoread_regex"], regex.IGNORECASE | regex.VERSION0)
+        except (regex.error, ValueError, RecursionError) as exc:
             raise BadRequest("Invalid regular expression") from exc
     return dict(values)
 
@@ -138,6 +155,15 @@ def parse_toggle_rule(data: Any) -> dict[str, Any]:
         "topic_id": optional_int(body, "topic_id"),
         "enabled": bool_value(body, "enabled"),
     }
+
+
+def parse_ai_config(config: Any) -> dict[str, str]:
+    if not isinstance(config, dict):
+        raise BadRequest("AI Read config must be an object")
+    reject_unknown(config, {"provider"})
+    if config.get("provider", "gemini") not in ("gemini", "decisions"):
+        raise BadRequest("Unknown AI Read provider")
+    return config
 
 
 def parse_apply_all_topics(data: Any) -> dict[str, Any]:

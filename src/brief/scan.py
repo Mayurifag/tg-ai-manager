@@ -1,5 +1,6 @@
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable, Coroutine
+from typing import Any
 
 from src.brief.drafts import text_payload
 from src.brief.extraction import extract
@@ -59,7 +60,7 @@ class BriefScans:
         self,
         tasks: BackgroundTasks,
         reservation: tuple[Scope, None],
-        run: Callable[[], Awaitable[None]],
+        run: Callable[[], Coroutine[Any, Any, None]],
         *,
         on_change: Callable[[], None],
     ) -> bool:
@@ -79,7 +80,7 @@ class BriefScans:
         return True
 
     def cancel(self, scope: Scope | None = None) -> None:
-        if self.active(scope):
+        if self._active is not None and self.active(scope):
             if (task := self._active[1]) is None:
                 self._active = None
             else:
@@ -95,11 +96,12 @@ async def run_scan(
     check: Callable[[], None],
     notify_cooldown: Callable[[], None],
 ) -> None:
-    async def persist(operation, *args, **kwargs):
+    async def locked(operation, *args, **kwargs):
         async with lock:
             check()
-            await operation(scope, *args, **kwargs)
+            result = await operation(scope, *args, **kwargs)
             check()
+            return result
 
     try:
         check()
@@ -111,7 +113,7 @@ async def run_scan(
         if through is None:
             async with asyncio.timeout(20):
                 through = max(cursor, await history.newest_id())
-        await persist(store.begin_scan, cursor, through)
+        await locked(store.begin_scan, cursor, through)
 
         preceding = []
         page = []
@@ -156,6 +158,7 @@ async def run_scan(
                             earlier[id] = message
             check()
             facts = []
+            prior = []
             if messages:
                 new_messages = [text_payload(message) for message in messages]
                 context = [text_payload(earlier[id], 900) for id in sorted(earlier)]
@@ -165,24 +168,32 @@ async def run_scan(
                 )
                 try:
                     async with gemini_context() as gemini:
-                        async with lock:
-                            check()
-                            prior = await store.prior_facts(scope, chunk_text, new_text)
-                            check()
-                        facts = await extract(gemini, new_messages, context, prior)
+                        prior = await locked(store.prior_facts, chunk_text, new_text)
+
+                        async def check_retry():
+                            await locked(store.check_prior_facts, prior)
+
+                        facts = await extract(
+                            gemini,
+                            new_messages,
+                            context,
+                            prior,
+                            check_retry=check_retry,
+                        )
                         check()
                 except TimeoutError:
                     raise BriefUnavailable(
                         "Gemini did not respond. Resume to retry."
                     ) from None
             end = page[count - 1][0] if count else through
-            await persist(
+            await locked(
                 store.commit_chunk,
                 cursor=cursor,
                 through=through,
                 end=end,
                 count=count,
                 facts=facts,
+                prior=prior,
             )
             if end == through:
                 return
@@ -204,7 +215,7 @@ async def run_scan(
             message = "The brief stopped before the next checkpoint."
         logger.warning("private_brief_scan_failed", category=type(error).__name__)
         try:
-            await persist(
+            await locked(
                 store.record_scan_issue,
                 message,
                 retry_after,

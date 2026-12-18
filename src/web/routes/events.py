@@ -1,10 +1,10 @@
 import asyncio
 import json
 
-from quart import Blueprint, current_app, render_template, request
+from quart import Blueprint, Response, render_template
 
 from src.container import get_account, get_chat_interactor
-from src.requests import BadRequest, optional_int, query_values
+from src.requests import BadRequest, optional_int, query_values, request
 from src.web.events import EventBroadcaster, RESYNC, Subscription
 
 events_bp = Blueprint("events", __name__)
@@ -19,7 +19,7 @@ class EventStream:
         self.broadcaster = broadcaster
         self.subscription = subscription
         self.adapter = adapter
-        self.snapshot = None
+        self.snapshot: str | None = None
         self.before_snapshot = 0
         self.closed = False
         self.ready = False
@@ -89,11 +89,11 @@ async def event_stream():
         return {"error": "Invalid subscription"}, 400
 
     if request.method == "HEAD":
-        return current_app.response_class(mimetype="text/event-stream")
+        return Response(mimetype="text/event-stream")
 
     adapter = request._account_adapter
     if params.get("account") != adapter.account_token:
-        return current_app.response_class(
+        return Response(
             'data: {"type":"account_changed"}\n\n', mimetype="text/event-stream"
         )
 
@@ -118,14 +118,17 @@ async def event_stream():
                 # Apply queued events that the history may already reflect
                 # before the snapshot, so they cannot overwrite newer state.
                 before_snapshot = subscription.queue.qsize()
+                revision = interactor.transcript_revision(chat_id, topic_id)
                 html = await render_template(
                     "chat/transcript.html.j2", messages=messages, chat_id=chat_id
                 )
-                frame = json.dumps({"type": "transcript_snapshot", "html": html})
+                frame = json.dumps(
+                    {"type": "transcript_snapshot", "html": html, "snapshot": revision}
+                )
         stream = EventStream(broadcaster, subscription, adapter)
         stream.snapshot = frame
         stream.before_snapshot = before_snapshot
-        response = current_app.response_class(stream, mimetype="text/event-stream")
+        response = Response(stream, mimetype="text/event-stream")
         response.headers["X-Accel-Buffering"] = "no"
         response.timeout = None
     except BaseException:

@@ -91,7 +91,12 @@ class BaseValkeyLogRepository:
             # if an explicit paginated history interface needs larger pages.
             items = await self.redis.zrevrange(self.key_prefix, 0, min(limit, 1000) - 1)
             raise_if_cancelled()
-            return [json.loads(i) for i in items]
+            records = []
+            for item in items:
+                if not isinstance(item, (str, bytes)):
+                    raise ValueError("Invalid history record")
+                records.append(json.loads(item))
+            return records
         except Exception as error:
             logger.warning(
                 f"{self.key_prefix}_fetch_failed", category=type(error).__name__

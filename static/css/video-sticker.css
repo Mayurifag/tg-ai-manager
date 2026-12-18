@@ -1,0 +1,337 @@
+.attachment-with-actions,
+.chat-pack {
+  position: relative;
+  width: fit-content;
+  max-inline-size: 100%;
+}
+
+.album-item .attachment-with-actions {
+  width: 100%;
+}
+
+.attachment-with-actions > .file-attachment {
+  padding-inline-end: 8.5rem;
+}
+
+.artwork-actions {
+  position: absolute;
+  inset-block-start: 4px;
+  inset-inline: 0;
+  margin-inline: auto;
+  width: max-content;
+  max-width: 100%;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  padding: 2px;
+  border: 1px solid var(--surface-border);
+  border-radius: 18px;
+  background: var(--surface-raised);
+  color: var(--text-primary);
+}
+
+.file-attachment + .artwork-actions {
+  inset-inline: auto 4px;
+}
+
+.artwork-actions button,
+a.chat-pack-edit {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-height: 32px;
+  padding: 2px 8px;
+  border-radius: 16px;
+  font-family: inherit;
+  font-size: 0.8rem;
+  font-weight: 600;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.artwork-actions button {
+  border: 0;
+  color: inherit;
+  background: transparent;
+}
+
+.artwork-actions button:is(:hover, :focus-visible),
+.chat-pack-edit:is(:hover, :focus-visible) {
+  background: var(--surface-hover);
+}
+
+.artwork-actions svg {
+  inline-size: 16px;
+  block-size: 16px;
+  flex: none;
+}
+
+.chat-pack-edit[hidden] {
+  display: none;
+}
+
+@media (hover: hover) {
+  :is(.attachment-with-actions, .chat-pack):not(:hover, :focus-within)
+    > .artwork-actions {
+    opacity: 0;
+    pointer-events: none;
+  }
+}
+
+@media (hover: hover) and (prefers-reduced-motion: no-preference) {
+  .artwork-actions {
+    transition:
+      opacity 120ms ease-out,
+      translate 120ms ease-out;
+  }
+  :is(.attachment-with-actions, .chat-pack):not(:hover, :focus-within)
+    > .artwork-actions {
+    translate: 0 3px;
+  }
+}
+
+.video-sticker-preview {
+  grid-column: 1 / -1;
+}
+
+.video-sticker-preview video {
+  display: block;
+  margin: 8px auto 0;
+  inline-size: min(100%, 240px);
+  max-block-size: 200px;
+  object-fit: contain;
+}
+
+.clip-play {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-inline-size: 100%;
+  min-block-size: 32px;
+  margin-block-start: 6px;
+  padding: 4px 9px;
+  border: 1px solid color-mix(in srgb, currentColor 28%, transparent);
+  border-radius: 7px;
+  background: var(--surface-inset);
+  color: var(--text-accent);
+  font-family: inherit;
+  font-size: 0.8rem;
+  font-weight: 600;
+  line-height: 1.2;
+  text-align: start;
+  vertical-align: top;
+  cursor: pointer;
+}
+
+.video-sticker-editor {
+  --sticker-gutter: clamp(16px, 5vw, 24px);
+  --sticker-backdrop: #000a;
+  box-sizing: border-box;
+  inline-size: min(440px, calc(100% - 24px));
+  max-block-size: calc(100dvh - 24px);
+  padding: 0;
+  overflow: auto;
+  border: 1px solid var(--surface-border);
+  border-radius: 14px;
+  background: var(--surface-bg);
+  color: var(--text-primary);
+}
+
+.video-sticker-editor::backdrop {
+  background: var(--sticker-backdrop);
+}
+
+.video-sticker-header {
+  position: relative;
+  padding: 18px var(--sticker-gutter) 4px;
+  padding-inline-end: calc(var(--sticker-gutter) + 32px);
+}
+
+.video-sticker-header h3 {
+  margin: 0 0 5px;
+  font-size: 1.2rem;
+  line-height: 1.25;
+}
+
+.video-sticker-editor p {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 0.85rem;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.video-sticker-close {
+  position: absolute;
+  inset-block-start: 8px;
+  inset-inline-end: 8px;
+  inline-size: 40px;
+  block-size: 40px;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 1.4rem;
+  cursor: pointer;
+}
+
+.video-sticker-close:hover {
+  background: var(--surface-hover);
+  color: var(--text-primary);
+}
+
+.video-sticker-editor fieldset {
+  display: grid;
+  min-inline-size: 0;
+  margin: 0;
+  border: 0;
+}
+
+.video-sticker-editor [hidden] {
+  display: none;
+}
+
+.video-sticker-fields {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 11px 12px;
+  padding: 14px var(--sticker-gutter) 16px;
+}
+
+.video-sticker-fields > label {
+  grid-column: span 2;
+}
+
+.video-sticker-fields > .video-sticker-emoji {
+  grid-column: span 1;
+}
+
+.video-sticker-fields > .video-sticker-destination {
+  grid-column: span 3;
+}
+
+.video-sticker-fields > :is(p, fieldset) {
+  grid-column: 1 / -1;
+}
+
+.video-sticker-fields label {
+  display: grid;
+  gap: 5px;
+  min-inline-size: 0;
+  font-size: 0.875rem;
+  font-weight: 600;
+}
+
+.video-sticker-fields :is(input, select) {
+  box-sizing: border-box;
+  inline-size: 100%;
+  min-block-size: 42px;
+  padding: 6px 10px;
+  border: 1px solid var(--surface-border);
+  border-radius: 8px;
+  background: var(--surface-inset);
+  color: var(--text-primary);
+  font: inherit;
+  font-weight: 400;
+}
+
+.video-sticker-fields input {
+  font-size: 1rem;
+}
+
+.video-sticker-editor .clip-timeline {
+  gap: 6px;
+  padding: 0;
+}
+
+.clip-timeline video {
+  width: 100%;
+  height: clamp(110px, 23dvh, 180px);
+  object-fit: contain;
+  background: transparent;
+  border-radius: 8px;
+}
+
+.clip-readout {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-variant-numeric: tabular-nums;
+}
+
+.clip-timeline input[type="range"] {
+  min-block-size: 28px;
+  padding: 0;
+  accent-color: var(--text-accent);
+  cursor: pointer;
+}
+
+.video-sticker-emoji input {
+  text-align: center;
+}
+
+.video-sticker-fields:disabled :is(input, select) {
+  color: var(--text-muted);
+}
+
+.video-sticker-editor .video-sticker-new-pack {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 12px;
+  padding: 10px 0 0;
+  border-block-start: 1px solid var(--surface-border);
+}
+
+.video-sticker-new-pack p {
+  grid-column: 1 / -1;
+}
+
+.video-sticker-footer {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 10px;
+  padding: 12px var(--sticker-gutter) 16px;
+  border-block-start: 1px solid var(--surface-border);
+}
+
+.video-sticker-footer p {
+  flex-basis: 100%;
+  color: var(--text-primary);
+}
+
+.video-sticker-primary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  min-block-size: 42px;
+  padding: 6px 15px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--text-accent);
+  color: var(--page-bg);
+  font-family: inherit;
+  font-size: 0.9rem;
+  font-weight: 650;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.video-sticker-primary:hover {
+  background: color-mix(in srgb, var(--text-accent) 85%, var(--text-primary));
+}
+
+.video-sticker-primary:disabled {
+  background: var(--surface-raised);
+  color: var(--text-muted);
+  cursor: default;
+}
+
+@media (max-width: 380px) {
+  .video-sticker-editor .video-sticker-new-pack {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

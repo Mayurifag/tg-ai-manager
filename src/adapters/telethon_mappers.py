@@ -22,6 +22,14 @@ from telethon import utils
 from src.domain.models import ChatType
 
 
+def local_reply_id(message: Any) -> int | None:
+    reply = getattr(message, "reply_to", None)
+    peer = getattr(reply, "reply_to_peer_id", None)
+    if peer is not None and peer != message.peer_id:
+        return None
+    return getattr(reply, "reply_to_msg_id", None)
+
+
 def map_telethon_dialog_to_chat_type(d: Any) -> ChatType:
     if d.is_user:
         return ChatType.USER

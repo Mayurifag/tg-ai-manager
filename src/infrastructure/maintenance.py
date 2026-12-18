@@ -1,7 +1,8 @@
 import asyncio
 
-from telethon.errors import FloodWaitError
+from telethon.errors import FloodPremiumWaitError, FloodWaitError
 
+from src.domain.errors import AccountChanged, TelegramUnavailable
 from src.infrastructure.logging import get_logger
 from src.infrastructure.tasks import raise_if_task_stopped, run_with_task_deadline
 
@@ -42,19 +43,64 @@ async def _connect_saved_account(rule_service, adapter, session, shutdown_event)
         raise_if_task_stopped()
 
 
-async def job_telegram_recovery(rule_service, user_repo, shutdown_event, user_id: int):
+async def job_startup_scan(rule_service, interactor, adapter, shutdown_event):
+    session = adapter._source_session_string
+
+    def check():
+        raise_if_task_stopped()
+        if not _is_saved_account(
+            adapter, rule_service.chat_repo, session, shutdown_event
+        ):
+            raise AccountChanged()
+
+    backoff = TELEGRAM_RECOVERY_INTERVAL
+    while not shutdown_event.is_set():
+        delay = TELEGRAM_RECOVERY_INTERVAL
+        try:
+            check()
+            if adapter.is_connected():
+                await interactor.get_chat_list(check_current=check)
+                check()
+                if adapter.is_connected():
+                    await rule_service.run_startup_scan(adapter)
+                    return
+        except AccountChanged:
+            return
+        except (Exception, asyncio.CancelledError) as error:
+            raise_if_task_stopped()
+            delay = backoff
+            backoff = min(backoff * 2, 60)
+            if isinstance(error, TelegramUnavailable):
+                delay = max(delay, error.retry_after or 0)
+            elif isinstance(error, (FloodWaitError, FloodPremiumWaitError)):
+                delay = max(delay, error.seconds)
+            logger.warning(
+                "startup_scan_failed", category=type(error).__name__, retry_after=delay
+            )
+        try:
+            await asyncio.wait_for(shutdown_event.wait(), timeout=delay)
+        except TimeoutError:
+            pass
+
+
+async def job_telegram_recovery(
+    rule_service, user_repo, shutdown_event, user_id: int, on_first_connection
+):
     """Reconnect promptly and reconcile approved scopes every 10 seconds.
 
     This is a safety net, not the primary update transport. Never infer read
     permission from a mention, reaction, or a partial global text rule.
     """
-    delay = TELEGRAM_RECOVERY_INTERVAL
+    delay = 0
+    backoff = TELEGRAM_RECOVERY_INTERVAL
+    startup_scheduled_for = None
     while not shutdown_event.is_set():
-        try:
-            await asyncio.wait_for(shutdown_event.wait(), timeout=delay)
-            break
-        except asyncio.TimeoutError:
-            pass
+        if delay:
+            try:
+                await asyncio.wait_for(shutdown_event.wait(), timeout=delay)
+                break
+            except TimeoutError:
+                pass
 
         delay = TELEGRAM_RECOVERY_INTERVAL
         try:
@@ -95,6 +141,14 @@ async def job_telegram_recovery(rule_service, user_repo, shutdown_event, user_id
                         {"telegram_id": adapter._self_id},
                         expected_session=session,
                     )
+                if startup_scheduled_for is not adapter:
+                    if _is_saved_account(
+                        adapter, rule_service.chat_repo, session, shutdown_event
+                    ):
+                        on_first_connection(adapter)
+                        startup_scheduled_for = adapter
+                        backoff = TELEGRAM_RECOVERY_INTERVAL
+                    continue
                 deadline = asyncio.get_running_loop().time() + 20
                 await run_with_task_deadline(
                     lambda: _reconcile_saved_account(
@@ -103,18 +157,22 @@ async def job_telegram_recovery(rule_service, user_repo, shutdown_event, user_id
                     deadline,
                     name="recovery_reconciliation",
                 )
-        except FloodWaitError as e:
+                backoff = TELEGRAM_RECOVERY_INTERVAL
+        except (FloodWaitError, FloodPremiumWaitError) as e:
             raise_if_task_stopped()
             delay = max(TELEGRAM_RECOVERY_INTERVAL, e.seconds)
             logger.warning("telegram_recovery_flood_wait", seconds=e.seconds)
-        except Exception as e:
+        except (Exception, asyncio.CancelledError) as e:
             raise_if_task_stopped()
+            delay = backoff
+            backoff = min(backoff * 2, 60)
             logger.warning("telegram_recovery_failed", category=type(e).__name__)
 
 
 async def job_background_maintenance(
     action_repo,
     event_repo,
+    rule_repo,
     interactor,
     user_repo,
     shutdown_event,
@@ -124,6 +182,8 @@ async def job_background_maintenance(
 
     async def run_once() -> None:
         try:
+            raise_if_task_stopped()
+            await rule_repo.cleanup_ad_checks()
             raise_if_task_stopped()
             await action_repo.cleanup_expired()
             raise_if_task_stopped()
@@ -137,7 +197,7 @@ async def job_background_maintenance(
 
                 def is_current():
                     raise_if_task_stopped()
-                    return _is_saved_account(
+                    return adapter.is_connected() and _is_saved_account(
                         adapter,
                         interactor.repository,
                         user.session_string,
@@ -167,7 +227,7 @@ async def job_background_maintenance(
             await run_with_task_deadline(
                 run_once, None, name="background_maintenance_pass"
             )
-        except Exception as e:
+        except (Exception, asyncio.CancelledError) as e:
             raise_if_task_stopped()
             logger.error("maintenance_job_error", category=type(e).__name__)
 
