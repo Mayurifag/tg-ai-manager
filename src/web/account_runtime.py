@@ -150,29 +150,16 @@ class AccountRuntime:
                 raise AccountChanged()
 
         check()
-        adapter = self._new_adapter()
         old = self.tg_adapter
 
-        async def retire_old() -> None:
-            try:
-                check()
-                await self.rule_service.retire_account()
-                check()
-                await old.disconnect()
-            finally:
-                check()
-
         with self.transition():
-            try:
-                old.retire()
-                self.events.invalidate_clients()
-                await run_with_task_deadline(
-                    retire_old, None, name="adapter_replacement_cleanup"
-                )
-                check()
-            except BaseException:
-                await cleanup_resource("replacement_telegram", adapter.disconnect)
-                raise
+            old.retire()
+            self.events.invalidate_clients()
+            await self.rule_service.retire_account()
+            check()
+            await old.disconnect()
+            check()
+            adapter = self._new_adapter()
             self.failed_relink = None
             self._publish_adapter(adapter)
         return adapter
@@ -186,7 +173,7 @@ class AccountRuntime:
         if (
             self.shutdown_event.is_set()
             or self.tg_adapter is not attempt
-            or attempt._source_session_string
+            or (attempt._source_session_string and not attempt._retired)
             or not user
             or not user.session_string
         ):

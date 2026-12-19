@@ -570,11 +570,7 @@ class RuleService:
                     if cached.provider == provider and not cached.retryable:
                         result = cached
                         return result
-            if (
-                not authorized()
-                or self._ai_active >= AI_MAX_CONCURRENT
-                or AI_TIMEOUT_SECONDS <= 0
-            ):
+            if not authorized() or self._ai_active >= AI_MAX_CONCURRENT:
                 return None
             result = await self._classify_ad(
                 event, provider, raw_text, authorized, user

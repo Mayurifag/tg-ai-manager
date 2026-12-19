@@ -4,7 +4,7 @@ import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any, Optional, cast
 
 from telethon import errors, functions, types, utils
 from telethon.tl import patched
@@ -444,9 +444,8 @@ class ReadOps:
         elif isinstance(
             peer, (types.InputPeerChannel, types.InputPeerChannelFromMessage)
         ):
-            request = functions.channels.ReadHistoryRequest(
-                utils.get_input_channel(peer), max_id
-            )
+            channel = cast(types.TypeInputChannel, utils.get_input_channel(peer))
+            request = functions.channels.ReadHistoryRequest(channel, max_id)
         else:
             request = functions.messages.ReadHistoryRequest(peer, max_id)
 

@@ -13,8 +13,7 @@ logger = get_logger(__name__)
 
 class MediaStore:
     def __init__(self) -> None:
-        self._db: sqlite3.Connection | None = None
-        self._cipher: AESGCM | None = None
+        self._storage: tuple[sqlite3.Connection, AESGCM] | None = None
         self._ids = count(1)
         self._discarded: list[tuple[int]] = []
         self._worker: ThreadPoolExecutor | None = None
@@ -25,16 +24,17 @@ class MediaStore:
 
     def _write(self, data: bytes, discarded: list[tuple[int]]) -> int | None:
         try:
-            if self._db is None:
-                self._cipher = AESGCM(AESGCM.generate_key(bit_length=256))
-                self._db = sqlite3.connect("")
-                self._db.execute(
-                    "CREATE TABLE media (id INTEGER PRIMARY KEY, data BLOB)"
-                )
+            if self._storage is None:
+                cipher = AESGCM(AESGCM.generate_key(bit_length=256))
+                db = sqlite3.connect("")
+                self._storage = db, cipher
+                db.execute("CREATE TABLE media (id INTEGER PRIMARY KEY, data BLOB)")
+            else:
+                db, cipher = self._storage
             row_id = next(self._ids)
-            with self._db as db:
+            with db:
                 db.executemany("DELETE FROM media WHERE id = ?", discarded)
-                ciphertext = self._cipher.encrypt(row_id.to_bytes(12), data, None)
+                ciphertext = cipher.encrypt(row_id.to_bytes(12), data, None)
                 db.execute("INSERT INTO media VALUES (?, ?)", (row_id, ciphertext))
             return row_id
         except sqlite3.Error as error:
@@ -53,15 +53,16 @@ class MediaStore:
         )
 
     def _read(self, row_id: int) -> bytes | None:
-        if self._db is None or self._cipher is None:
+        if self._storage is None:
             return None
+        db, cipher = self._storage
         try:
-            row = self._db.execute(
+            row = db.execute(
                 "SELECT data FROM media WHERE id = ?", (row_id,)
             ).fetchone()
             if row is None:
                 return None
-            return self._cipher.decrypt(row_id.to_bytes(12), row[0], None)
+            return cipher.decrypt(row_id.to_bytes(12), row[0], None)
         except (sqlite3.Error, InvalidTag) as error:
             logger.warning("media_cache_read_failed", category=type(error).__name__)
             return None
@@ -79,10 +80,10 @@ class MediaStore:
         return await asyncio.shield(pending)
 
     def _reset(self) -> None:
-        self._cipher = None
-        if self._db is not None:
-            self._db.close()
-            self._db = None
+        if self._storage is not None:
+            db, _ = self._storage
+            self._storage = None
+            db.close()
 
     async def close(self) -> None:
         self._discarded.clear()

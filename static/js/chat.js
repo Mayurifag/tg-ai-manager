@@ -1379,6 +1379,7 @@ document.addEventListener("tg:event", (e) => {
     allLoaded = false;
     prefetchedHistory = null;
     albumRefreshes.clear();
+    pendingMessageReactions.clear();
     container.innerHTML = data.html;
     window.parseAppleEmojis(container);
     window.renderLocalTimes(container);

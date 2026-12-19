@@ -139,18 +139,7 @@ async def qr_start():
                     ), 409
             current_app.combined_snapshots.clear()
             account = get_account()
-            adapter = await account.restart_login()
-            replacement_token = adapter.account_token
-
-            @after_this_request
-            async def include_replacement_token(response):
-                if response.status_code >= 400:
-                    response.headers["X-Account-Token"] = replacement_token
-                return response
-
-            _ensure_login_active(adapter)
-            adapter._expected_login_account_id = expected_account_id
-            adapter._login_attempt_id = secrets.token_urlsafe(24)
+            adapter = current
 
             async def start_qr_login() -> str:
                 _ensure_login_active(adapter)
@@ -159,6 +148,10 @@ async def qr_start():
                 )
 
             try:
+                adapter = await account.restart_login()
+                _ensure_login_active(adapter)
+                adapter._expected_login_account_id = expected_account_id
+                adapter._login_attempt_id = secrets.token_urlsafe(24)
                 url = await run_with_task_deadline(
                     start_qr_login, None, name="qr_login_start"
                 )
@@ -174,6 +167,12 @@ async def qr_start():
             except BaseException:
                 await account.restore_saved_login(adapter, user)
                 replacement_token = account.tg_adapter.account_token
+
+                @after_this_request
+                async def include_replacement_token(response):
+                    response.headers["X-Account-Token"] = replacement_token
+                    return response
+
                 raise
 
             return jsonify(
@@ -353,8 +352,7 @@ async def _finish_login_locked(adapter) -> None:
         try:
             await _finalize_login_locked(adapter, existing_user)
         except BaseException:
-            if existing_user and existing_user.session_string:
-                await account.restore_saved_login(adapter, existing_user)
+            await account.restore_saved_login(adapter, existing_user)
             raise
 
 

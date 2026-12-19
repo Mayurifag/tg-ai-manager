@@ -239,6 +239,38 @@ class AccountScope(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result.status_code, 200)
             self.assertIsNone(await app.user_repo.get_user(1))
 
+    async def test_disconnect_during_relink_teardown_restores_saved_session(self):
+        app = await self.saved_account_app()
+        account = app.accounts[1]
+        old = account.tg_adapter
+        closing = asyncio.Event()
+
+        async def disconnect():
+            closing.set()
+            await asyncio.Future()
+
+        with (
+            patch.object(old.client, "is_connected", lambda: not closing.is_set()),
+            patch.object(old.client, "disconnect", disconnect),
+        ):
+            async with (
+                asyncio.timeout(3),
+                app.test_client().request(
+                    "/accounts/1/api/auth/qr/start",
+                    method="POST",
+                    headers=self.headers(old.account_token),
+                ) as request,
+            ):
+                await request.send_complete()
+                await closing.wait()
+                await request.disconnect()
+
+        restored = account.tg_adapter
+        self.assertFalse(restored._retired)
+        self.assertEqual(restored._source_session_string, self.user.session_string)
+        self.assertIs(account.chat_interactor.repository, restored)
+        self.assertIs(account.rule_service.chat_repo, restored)
+
     async def test_expired_relink_restores_saved_session_without_polling(self):
         app = await self.saved_account_app()
         account = app.accounts[1]
