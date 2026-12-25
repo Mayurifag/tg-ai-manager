@@ -187,7 +187,7 @@ class WriteOps:
                 if not completion.done():
                     completion.set_result(result)
 
-        await self._write_queue.enqueue(send)
+        await self._write_queue.enqueue(send, chat_id=None if comment else chat_id)
         self._pending_messages.add(message)
         completion.add_done_callback(lambda _: self._pending_messages.discard(message))
         return message
@@ -221,7 +221,7 @@ class WriteOps:
                     chat_id, msg_id, "reaction_failed", "Reaction failed"
                 )
 
-        await self._write_queue.enqueue(_do)
+        await self._write_queue.enqueue(_do, chat_id=chat_id)
         return True
 
     async def send_automatic_reaction(
@@ -274,7 +274,7 @@ class WriteOps:
                     )
 
         try:
-            await self._write_queue.enqueue(_do, automatic=True)
+            await self._write_queue.enqueue(_do, automatic=True, chat_id=chat_id)
         except BaseException:
             self._pending_automatic_reactions.discard(key)
             raise

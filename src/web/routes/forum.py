@@ -48,7 +48,6 @@ async def forum_view(chat_id: int):
     check()
     if not chat:
         abort(404)
-    interactor.prefetch_topics(chat, page.topics)
     next_cursor = page.next_cursor
     result = await render_template(
         "forum/forum.html.j2",

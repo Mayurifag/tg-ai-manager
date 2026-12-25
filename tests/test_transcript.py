@@ -303,8 +303,24 @@ class TranscriptStream(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.status_code, 504)
             self.assertEqual((await response.get_json())["code"], "delivery_unknown")
             release.set()
-            await queue._queue.join()
+            await queue.join()
         transport.send_message.assert_awaited_once()
+
+    async def test_list_summary_keeps_display_text_and_omits_full_transcript(self):
+        client = self.account.events.subscribe()
+        for text, expected in (
+            ("A new message", "A new message"),
+            ("A &amp; B<br><b>next</b>", "A & B\nnext"),
+            ("Fish &amp; chips", "Fish & chips"),
+        ):
+            await self.publish(2, text)
+            summary = json.loads(client.queue.get_nowait())
+            self.assertEqual(summary["text_plain"], expected)
+            self.assertEqual(summary["chat_id"], "42")
+            self.assertIsNone(summary["rendered_html"])
+            self.assertEqual(
+                set(summary["message_model"]), {"id", "date", "is_outgoing"}
+            )
 
     async def test_topic_catches_up_once_then_delivers_live_events(self):
         @self.app.context_processor
@@ -331,6 +347,10 @@ class TranscriptStream(unittest.IsolatedAsyncioTestCase):
     async def test_current_transcript_opens_without_another_history_read(self):
         async with self.app.test_app():
             client = self.app.test_client()
+            prefetch = await client.head("/accounts/1/api/chat/42/history")
+            self.assertEqual(prefetch.status_code, 200)
+            self.assertEqual(await prefetch.get_data(), b"")
+            self.assertEqual(self.history_reads, 1)
             connection = await self.open_transcript(client)
             async with connection as stream, asyncio.timeout(3):
                 self.assertEqual(await stream.receive(), b": connected\n\n")
@@ -340,6 +360,21 @@ class TranscriptStream(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(live["message_model"]["id"], 2)
                 self.assertEqual(self.history_reads, 1)
                 await stream.disconnect()
+
+    async def test_repeated_resync_cannot_hold_the_history_lock_indefinitely(self):
+        async def unstable_history(*args, **kwargs):
+            if load.await_count <= 3:
+                await self.account.chat_interactor.handle_event(
+                    SystemEvent("resync_required", "", "")
+                )
+            return self.messages.copy()
+
+        load = self.adapter.get_messages = AsyncMock(side_effect=unstable_history)
+        client = self.app.test_client()
+        path = "/accounts/1/api/chat/42/history"
+        self.assertEqual((await client.get(path)).status_code, 503)
+        self.assertEqual(load.await_count, 3)
+        self.assertEqual((await client.get(path)).status_code, 200)
 
     async def test_video_renders_telegram_thumbnail_as_its_poster(self):
         video = self.message(2, "")

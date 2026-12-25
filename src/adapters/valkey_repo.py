@@ -2,7 +2,7 @@ import json
 import time
 from datetime import datetime
 from typing import List, Dict, Any
-from dataclasses import asdict, replace
+from dataclasses import asdict
 from redis.asyncio import Redis
 from src.domain.errors import LogUnavailable
 from src.domain.models import ActionLog, SystemEvent
@@ -164,9 +164,8 @@ class ValkeyEventRepository(BaseValkeyLogRepository):
             "edited": "Message edited",
             "action": "Chat action",
         }.get(event.type, event.text)
-        event_copy = asdict(
-            replace(event, text=label, rendered_html=None, message_model=None)
-        )
+        event_copy = event.summary_payload()
+        event_copy["text"] = label
 
         await self._add_item(event_copy, event.date.timestamp())
 

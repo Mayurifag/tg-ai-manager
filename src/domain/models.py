@@ -1,4 +1,4 @@
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from datetime import datetime, timezone
 from enum import Enum
 from hashlib import sha256
@@ -256,6 +256,12 @@ class SystemEvent:
     read_origin: Optional[str] = None
     read_through: Optional[int] = None
     edit_pts: Optional[int] = None
+
+    def summary_payload(self) -> dict:
+        payload = {f.name: getattr(self, f.name) for f in fields(SystemEvent)}
+        payload["message_model"] = None
+        payload["rendered_html"] = None
+        return payload
 
 
 @dataclass

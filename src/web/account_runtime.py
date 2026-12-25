@@ -99,7 +99,9 @@ class AccountRuntime:
     def _ad_check_changed(self, event: SystemEvent, result: AdCheck):
         if event.chat_id is None:
             raise ValueError("An ad check requires a chat")
-        self.chat_interactor.ad_check_changed(event.chat_id, event.topic_id)
+        self.chat_interactor.ad_check_changed(
+            event.chat_id, event.topic_id, event.message_model
+        )
         self.events.notify_ad_check(event, result)
 
     def _new_adapter(self, user=None) -> TelethonAdapter:

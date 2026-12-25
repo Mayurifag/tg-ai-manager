@@ -1,6 +1,6 @@
 import asyncio
 import json
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass
 from types import SimpleNamespace
 from typing import Optional
 
@@ -111,13 +111,15 @@ class EventBroadcaster:
         self._notify_brief('{"type":"brief_scan_changed"}', chat_id)
 
     def notify_ad_check(self, event: SystemEvent, result: AdCheck):
-        data = json.dumps(ad_check_payload(event, result))
+        data = None
         for client in self._clients:
-            if client.chat_id == event.chat_id and client.topic_id in (
-                None,
-                event.topic_id,
-            ):
-                self._enqueue(client, data)
+            if client.stale or client.chat_id != event.chat_id:
+                continue
+            if client.topic_id not in (None, event.topic_id):
+                continue
+            if data is None:
+                data = json.dumps(ad_check_payload(event, result))
+            self._enqueue(client, data)
 
     def notify_brief_deletion(self, chat_id: int, fact_id: int | None) -> None:
         self._notify_brief(
@@ -142,7 +144,7 @@ class EventBroadcaster:
         if not clients:
             return
 
-        payload = asdict(replace(event, message_model=None, rendered_html=None))
+        payload = event.summary_payload()
         if event.chat_id is not None:
             payload["chat_id"] = str(event.chat_id)
         payload["text_plain"] = html_to_text(event.text)

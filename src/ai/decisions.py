@@ -1,3 +1,5 @@
+from http.cookiejar import CookieJar, DefaultCookiePolicy
+
 import httpx2
 
 from src.ai.email_masking import EmailMask
@@ -6,10 +8,19 @@ from src.ai.prompts import prompt
 AD_PROBABILITY_THRESHOLD = 0.90
 
 
-async def ad_probability(api_key: str, text: str) -> float | None:
-    emails = EmailMask()
-    async with httpx2.AsyncClient(follow_redirects=False) as client:
-        response = await client.post(
+class DecisionsClassifier:
+    def __init__(self) -> None:
+        self._client = httpx2.AsyncClient(
+            follow_redirects=False,
+            cookies=CookieJar(policy=DefaultCookiePolicy(allowed_domains=())),
+        )
+
+    async def close(self) -> None:
+        await self._client.aclose()
+
+    async def ad_probability(self, api_key: str, text: str) -> float | None:
+        emails = EmailMask()
+        response = await self._client.post(
             "https://api.openai.com/v1/decisions",
             headers={"Authorization": f"Bearer {api_key}"},
             json={

@@ -15,12 +15,145 @@ from src.adapters.telegram.recovering_client import _WriteAwarePacker
 from src.adapters.telegram.write_ops import WriteOps
 from src.domain.errors import TelegramUnavailable
 from src.domain.models import Chat, ChatType, Message, SystemEvent
-from src.infrastructure.telegram_queue import TelegramWriteQueue
+from src.infrastructure.telegram_queue import TelegramWriteQueue, WriteQueueFull
+from src.rules.models import Rule, RuleType
 from src.rules.service import RuleService
 from src.users.models import User
 
 
 class TelegramWrites(unittest.IsolatedAsyncioTestCase):
+    async def test_sends_pass_unrelated_reads_without_starving_them(self):
+        order = []
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def read(request):
+            order.append(request.max_id)
+            started.set()
+            await release.wait()
+            return True
+
+        async def send(peer, text, **kwargs):
+            order.append(text)
+            return True
+
+        client = SimpleNamespace(
+            get_input_entity=AsyncMock(
+                side_effect=lambda p: types.InputPeerChat(p.chat_id)
+            ),
+            send_once=read,
+            send_message=send,
+        )
+        queue = TelegramWriteQueue()
+        ops = WriteOps(client, None, queue, None)
+        rules = {-i: Rule(1, -i) for i in range(1, 7)}
+
+        async def snapshot(users, chat_id, topic_id):
+            return User(1), {RuleType.AUTOREAD: rules[chat_id]}
+
+        service = RuleService(
+            SimpleNamespace(get_snapshot=snapshot), AsyncMock(), ops, None
+        )
+        self.addAsyncCleanup(ops.close)
+        self.addAsyncCleanup(queue.stop)
+        async with asyncio.timeout(2):
+            for offset in (0, 6):
+                for i in range(1, 7):
+                    bound = offset + i
+                    message = Message(bound, "News", datetime.now(UTC), "Peer", False)
+                    await service.handle_new_message_event(
+                        SystemEvent(
+                            "message",
+                            "News",
+                            "Group",
+                            chat_id=-i,
+                            message_model=message,
+                        )
+                    )
+            await queue.start()
+            await started.wait()
+            messages = [await ops.queue_message(-10, str(i)) for i in range(8)]
+            release.set()
+            await queue.join()
+        self.assertEqual(order[:2], [1, "0"])
+        self.assertLess(order.index(2), order.index("7"))
+        self.assertEqual(
+            [x for x in order if isinstance(x, int)],
+            list(range(1, 7)) + list(range(7, 13)),
+        )
+        self.assertEqual(
+            [x for x in order if isinstance(x, str)], list(map(str, range(8)))
+        )
+        self.assertTrue(all(m.completion.result().error is None for m in messages))
+
+    async def test_automatic_reads_respect_topic_policy_and_manual_order(self):
+        peer = types.InputPeerChannel(42, 1)
+        chat_id = utils.get_peer_id(peer)
+        writes = []
+
+        async def read(request):
+            writes.append((request.msg_id, request.read_max_id))
+            return True
+
+        async def send(*args, **kwargs):
+            writes.append("sent")
+            return True
+
+        client = AsyncMock(return_value=SimpleNamespace(topics=[]))
+        client.get_input_entity.return_value = peer
+        client.send_once = read
+        client.send_message = send
+        queue = TelegramWriteQueue()
+        ops = WriteOps(client, None, queue, None)
+        self.addAsyncCleanup(ops.close)
+        self.addAsyncCleanup(queue.stop)
+
+        async def enqueue(topic, bound, *, selective=False, valid=True):
+            await ops.mark_automatic_as_read(
+                chat_id,
+                topic,
+                bound,
+                AsyncMock(return_value=valid),
+                AsyncMock(),
+                selective=selective,
+                chat_name="Forum",
+                topic_name="Topic",
+            )
+
+        await enqueue(7, 10)
+        await enqueue(7, 11)
+        await enqueue(8, 12)
+        await enqueue(7, 13, selective=True)
+        await enqueue(7, 14)
+        await ops.queue_message(chat_id, "Reply", topic_id=7)
+        await enqueue(7, 15)
+        await enqueue(7, 16, valid=False)
+        await queue.start()
+        async with asyncio.timeout(2):
+            await queue.join()
+        client.assert_awaited_once()
+        self.assertEqual(writes, [(7, 10), (7, 11), (8, 12), (7, 14), "sent", (7, 15)])
+
+    async def test_full_queue_keeps_manual_reserve_and_unscoped_barriers(self):
+        queue = TelegramWriteQueue(max_pending=3, manual_reserve=1)
+        self.addAsyncCleanup(queue.stop)
+        order = []
+
+        async def append(value):
+            order.append(value)
+
+        await queue.enqueue(lambda: append("read"), automatic=True, chat_id=1)
+        await queue.enqueue(lambda: append("sticker"))
+        with self.assertRaises(WriteQueueFull):
+            await queue.enqueue(lambda: append("overflow"), automatic=True, chat_id=2)
+        await queue.enqueue(lambda: append("send"), chat_id=3)
+        with self.assertRaises(WriteQueueFull):
+            await queue.enqueue(lambda: append("overflow"), chat_id=4)
+        await queue.start()
+        async with asyncio.timeout(2):
+            await queue.join()
+        self.assertEqual(order, ["read", "sticker", "send"])
+        self.assertEqual(queue.queue_size(), 0)
+
     async def test_reads_and_writes_reject_a_cached_peer_with_the_same_bare_id(self):
         adapter = TelethonAdapter(None, 1, "fixture")
         self.addAsyncCleanup(adapter.disconnect)
@@ -49,7 +182,7 @@ class TelegramWrites(unittest.IsolatedAsyncioTestCase):
             message = await adapter.queue_message(chat_id, "Stay in the group")
             await adapter.send_reaction(chat_id, 7, "👍")
             await adapter.mark_as_read(chat_id, max_id=7)
-            await adapter._write_queue._queue.join()
+            await adapter._write_queue.join()
         self.assertIsNotNone(message.completion.result().error)
         client.send_message.assert_not_awaited()
         client.send_once.assert_not_awaited()
@@ -212,6 +345,40 @@ class TelegramWrites(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNotNone(queued.error)
             transport.assert_awaited_once()
 
+    async def test_manual_read_server_retry_yields_to_another_chat(self):
+        adapter = TelethonAdapter(None, 1, "fixture")
+        self.addAsyncCleanup(adapter.disconnect)
+        sender = adapter.client._sender
+        sender._send_queue = _WriteAwarePacker(sender._state, sender._loggers)
+        adapter.client.get_input_entity = AsyncMock(
+            return_value=types.InputPeerChat(42)
+        )
+        order = []
+        retried = asyncio.Event()
+
+        def send(request, **kwargs):
+            order.append(request.max_id)
+            reply = asyncio.get_running_loop().create_future()
+            if len(order) == 1:
+                reply.set_exception(errors.ServerError(request, "INTERNAL"))
+            else:
+                reply.set_result(types.messages.AffectedMessages(1, 1))
+                retried.set()
+            return reply
+
+        async def other_write():
+            order.append("other")
+
+        sender.send = send
+        queue = adapter._write_queue
+        await adapter.mark_as_read(-42, max_id=7)
+        await queue.enqueue(other_write, chat_id=-43)
+        await queue.start()
+        async with asyncio.timeout(4):
+            await retried.wait()
+            await queue.join()
+        self.assertEqual(order, [7, "other", 7])
+
     async def test_manual_read_retries_same_bound_without_blocking_other_work(self):
         first_write, finished, unrelated = (asyncio.Event() for _ in range(3))
         writes = []
@@ -220,8 +387,6 @@ class TelegramWrites(unittest.IsolatedAsyncioTestCase):
             get_input_entity = AsyncMock(return_value=types.InputPeerUser(42, 1))
 
             async def __call__(self, request):
-                if isinstance(request, functions.messages.ReadHistoryRequest):
-                    return await self.read(request.max_id)
                 self.lookups += 1
                 return SimpleNamespace(
                     dialogs=[
@@ -236,8 +401,8 @@ class TelegramWrites(unittest.IsolatedAsyncioTestCase):
 
             lookups = 0
 
-            async def read(self, max_id):
-                writes.append(max_id)
+            async def send_once(self, request):
+                writes.append(request.max_id)
                 if len(writes) == 1:
                     first_write.set()
                     raise errors.FloodWaitError(None, capture=1)
@@ -324,12 +489,12 @@ class TelegramWrites(unittest.IsolatedAsyncioTestCase):
                 chat_name="Forum",
                 topic_name="Topic",
             )
-            await adapter._write_queue._queue.join()
+            await adapter._write_queue.join()
             self.assertEqual(
                 attempts, [functions.messages.ReadDiscussionRequest(peer, 7, 9)]
             )
             await rechecked.wait()
-            await adapter._write_queue._queue.join()
+            await adapter._write_queue.join()
         self.assertEqual(len(attempts), 1)
         on_success.assert_not_awaited()
 
@@ -340,7 +505,7 @@ class TelegramWrites(unittest.IsolatedAsyncioTestCase):
             types.InputPeerChat(42),
             types.InputPeerChannel(42, 1),
         ]
-        client.send_once.side_effect = errors.FloodWaitError(None, capture=60)
+        client.send_once.side_effect = [errors.FloodWaitError(None, capture=60), True]
         ops = ReadOps(client, None, None)
         self.addAsyncCleanup(ops.close)
         with self.assertRaises(errors.FloodWaitError):
@@ -351,9 +516,10 @@ class TelegramWrites(unittest.IsolatedAsyncioTestCase):
         client.send_once.assert_awaited_once()
         channel = utils.get_peer_id(types.PeerChannel(42))
         self.assertTrue(await ops._send_mark_as_read(channel, None, 9))
-        client.assert_awaited_once_with(
+        client.send_once.assert_awaited_with(
             functions.channels.ReadHistoryRequest(types.InputChannel(42, 1), 9)
         )
+        self.assertEqual(client.send_once.await_count, 2)
 
     async def test_regex_reads_recheck_message_text_at_startup_and_on_arrival(self):
         peer = types.InputPeerUser(42, 1)
@@ -404,7 +570,7 @@ class TelegramWrites(unittest.IsolatedAsyncioTestCase):
             client.text = "Meeting today"
             async with asyncio.timeout(2):
                 await service.run_startup_scan(adapter)
-                await queue._queue.join()
+                await queue.join()
                 client.send_once.assert_not_awaited()
                 for text in ("Meeting today", "Sale today"):
                     client.text = text
@@ -417,7 +583,7 @@ class TelegramWrites(unittest.IsolatedAsyncioTestCase):
                             message_model=message,
                         )
                     )
-                    await queue._queue.join()
+                    await queue.join()
                     self.assertEqual(
                         client.send_once.await_count,
                         int(text == "Sale today"),
@@ -476,7 +642,7 @@ class TelegramWrites(unittest.IsolatedAsyncioTestCase):
                             topic_name=None,
                         )
                         await received.wait()
-                        await queue._queue.join()
+                        await queue.join()
                         self.assertEqual(len(requests), 1)
                         self.assertIsInstance(
                             requests[0], functions.messages.GetPeerDialogsRequest
@@ -559,7 +725,7 @@ class TelegramWrites(unittest.IsolatedAsyncioTestCase):
                 await unrelated.wait()
                 self.assertFalse(rechecked.is_set())
                 await rechecked.wait()
-                await queue._queue.join()
+                await queue.join()
                 if still_eligible:
                     await completed.wait()
                     client.send_once.assert_awaited_once_with(

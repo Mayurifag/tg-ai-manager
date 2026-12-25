@@ -170,7 +170,9 @@ class ReadOps:
             try:
                 await asyncio.sleep(delay)
                 if not self._closed:
-                    await self._write_queue.enqueue(attempt_read, automatic=True)
+                    await self._write_queue.enqueue(
+                        attempt_read, automatic=True, chat_id=chat_id
+                    )
             except RuntimeError as error:
                 logger.warning(
                     "automatic_read_retry_not_queued",
@@ -223,7 +225,11 @@ class ReadOps:
                 self._delayed_automatic_reads += 1
                 self._start_task(retry_after(delay))
 
-        await self._write_queue.enqueue(attempt_read, automatic=True)
+        await self._write_queue.enqueue(
+            attempt_read,
+            automatic=True,
+            chat_id=chat_id,
+        )
         return True
 
     async def can_selectively_read(
@@ -357,7 +363,7 @@ class ReadOps:
                 lambda: self._drain(key, pending, attempt), name="queued_manual_read"
             )
 
-        await self._write_queue.enqueue(_do)
+        await self._write_queue.enqueue(_do, chat_id=key[0])
 
     async def _finish_manual_read(self, key: ReadKey) -> None:
         if self._closed or key not in self._pending:
@@ -438,7 +444,7 @@ class ReadOps:
         self._active_keys.clear()
         self._confirmed_reads.clear()
 
-    async def _send_read_request(self, peer, topic_id, max_id, origin):
+    async def _send_read_request(self, peer, topic_id, max_id):
         if topic_id is not None:
             request = functions.messages.ReadDiscussionRequest(peer, topic_id, max_id)
         elif isinstance(
@@ -453,9 +459,7 @@ class ReadOps:
         if remaining > 0:
             raise errors.FloodWaitError(request, capture=math.ceil(remaining))
         try:
-            if origin == "automatic":
-                return await self.client.send_once(request)
-            return await self.client(request)
+            return await self.client.send_once(request)
         except (errors.FloodWaitError, errors.FloodPremiumWaitError) as error:
             self._read_retry_at[type(request)] = time.monotonic() + max(
                 1, error.seconds
@@ -496,7 +500,7 @@ class ReadOps:
                 raise_if_task_stopped()
                 if self._closed or not valid:
                     return False
-            result = await self._send_read_request(input_peer, topic_id, max_id, origin)
+            result = await self._send_read_request(input_peer, topic_id, max_id)
             raise_if_task_stopped()
             applied = result is True or (
                 topic_id is None and isinstance(result, types.messages.AffectedMessages)

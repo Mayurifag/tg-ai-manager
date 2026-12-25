@@ -2,7 +2,7 @@ import asyncio
 import re
 import time
 
-from quart import Blueprint, abort, jsonify, render_template
+from quart import Blueprint, Response, abort, jsonify, render_template
 
 from src.ai.prompts import prompt
 from src.brief.drafts import valid_text
@@ -266,6 +266,8 @@ async def api_chat_history(chat_id: int):
         chat_id, topic_id=topic_id, offset_id=int(raw_offset)
     )
     check()
+    if request.method == "HEAD":
+        return Response(mimetype="application/json")
     html_content = await render_template(
         "chat/messages_partial.html.j2", messages=messages, chat_id=chat_id
     )

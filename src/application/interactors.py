@@ -5,6 +5,7 @@ import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
+from functools import cached_property
 from typing import Any, Dict, List, Optional
 from weakref import WeakValueDictionary
 
@@ -15,7 +16,6 @@ from src.domain.errors import AccountChanged, TelegramUnavailable
 from src.domain.models import (
     ActionLog,
     Chat,
-    ChatType,
     ForumTopicCursor,
     ForumTopicPage,
     Message,
@@ -40,9 +40,7 @@ MAX_MESSAGE_CACHES = 100
 # more concurrently active histories or forums than these cache sizes.
 MAX_MESSAGE_VERSIONS = 2048
 MAX_FORUM_TOPIC_CACHES = 100
-MAX_EVENT_PREFETCH_TRACKED = 1000
 PREFETCH_WORKERS = 3
-EVENT_PREFETCH_INTERVAL = 20
 HISTORY_PAGE_SIZE = 20
 # Look ahead near a history boundary without scanning an unbounded chat.
 ALBUM_BOUNDARY_BAND = 10
@@ -76,6 +74,21 @@ def group_messages_into_albums(messages: list[Message]) -> list[Message]:
 
 
 @dataclass
+class _CachedHistory:
+    cached_at: float
+    raw: list[Message]
+    checks_dirty: bool = False
+
+    def fresh(self) -> bool:
+        ttl = MESSAGE_CACHE_TTL if self.raw else EMPTY_CACHE_TTL
+        return time.monotonic() - self.cached_at < ttl
+
+    @cached_property
+    def messages(self) -> list[Message]:
+        return group_messages_into_albums(self.raw)
+
+
+@dataclass
 class ChatPage:
     chats: List[Chat]
     snapshot: str
@@ -105,26 +118,25 @@ class ChatInteractor:
         self._chat_list_generation = 0
         self._dirty_chat_ids: set[int] = set()
         self._chat_scan_retry_at = 0.0
-        self._messages: OrderedDict[
-            tuple[int, Optional[int]], tuple[float, List[Message]]
-        ] = OrderedDict()
+        self._messages: OrderedDict[tuple[int, Optional[int]], _CachedHistory] = (
+            OrderedDict()
+        )
         self._message_locks: WeakValueDictionary[
             tuple[int, Optional[int]], asyncio.Lock
         ] = WeakValueDictionary()
         self._message_versions: OrderedDict[int, int] = OrderedDict()
         self._message_version_epoch = 0
         self._transcript_scope = secrets.token_urlsafe(12)
-        self._last_event_prefetch: OrderedDict[int, float] = OrderedDict()
         self._forum_topics: OrderedDict[int, tuple[float, ForumTopicPage]] = (
             OrderedDict()
         )
         self._forum_locks: WeakValueDictionary[int, asyncio.Lock] = (
             WeakValueDictionary()
         )
-        self._prefetch_queue: asyncio.Queue[tuple[int, Chat, Optional[int]]] = (
-            asyncio.Queue(maxsize=100)
+        self._prefetch_queue: asyncio.Queue[tuple[int, int]] = asyncio.Queue(
+            maxsize=100
         )
-        self._prefetch_pending: set[tuple[int, int, Optional[int]]] = set()
+        self._prefetch_pending: set[tuple[int, int]] = set()
 
     async def shutdown(self):
         await self.repository.disconnect()
@@ -138,7 +150,6 @@ class ChatInteractor:
         self._messages.clear()
         self._forum_topics.clear()
         self._clear_message_versions()
-        self._last_event_prefetch.clear()
         while not self._prefetch_queue.empty():
             self._prefetch_queue.get_nowait()
             self._prefetch_queue.task_done()
@@ -160,10 +171,28 @@ class ChatInteractor:
         epoch, version = self._message_version(chat_id)
         return f"{self._transcript_scope}:{chat_id}:{topic_id}:{epoch}:{version}"
 
-    def ad_check_changed(self, chat_id: int, topic_id: int | None):
+    def ad_check_changed(
+        self, chat_id: int, topic_id: int | None, message: Message | None = None
+    ):
         self._bump_message_version(chat_id)
-        self._messages.pop((chat_id, topic_id), None)
-        self._messages.pop((chat_id, None), None)
+        for key in {(chat_id, topic_id), (chat_id, None)}:
+            cached = self._messages.get(key)
+            if cached is None:
+                continue
+            if not self.attach_ad_checks or (
+                message
+                and any(
+                    item.id == message.id
+                    and (
+                        item.edit_date != message.edit_date
+                        or item.classification_text != message.classification_text
+                    )
+                    for item in cached.raw
+                )
+            ):
+                del self._messages[key]
+            else:
+                cached.checks_dirty = True
 
     def _message_version(self, chat_id: int) -> tuple[int, int]:
         return self._message_version_epoch, self._message_versions.get(chat_id, 0)
@@ -227,7 +256,7 @@ class ChatInteractor:
         end = offset + limit
         page_chats = chats[offset:end]
         if prefetch and not stale:
-            self._queue_prefetch(page_chats)
+            self._prefetch_avatars(page_chats)
         return ChatPage(page_chats, snapshot, end if end < len(chats) else None, stale)
 
     async def get_chat_list(
@@ -287,6 +316,8 @@ class ChatInteractor:
                                 continue
                         self._chat_list = (time.monotonic(), chats)
                         self._chat_list_scan_revision = revision
+                        if revision == self._chat_list_revision:
+                            self._dirty_chat_ids.clear()
                         self._chat_scan_retry_at = 0.0
                     except AccountChanged:
                         check()
@@ -305,56 +336,26 @@ class ChatInteractor:
                         raise
                 return self._chat_list[1]
 
-    def _queue_prefetch(
-        self, chats: List[Chat], topic_id: Optional[int] = None
-    ) -> None:
+    def _prefetch_avatars(self, chats: List[Chat]) -> None:
         for chat in chats:
-            key = (self._chat_list_generation, chat.id, topic_id)
+            if not chat.image_url:
+                continue
+            key = (self._chat_list_generation, chat.id)
             if key in self._prefetch_pending or self._prefetch_queue.full():
                 continue
             self._prefetch_pending.add(key)
-            self._prefetch_queue.put_nowait(
-                (self._chat_list_generation, chat, topic_id)
-            )
-
-    def prefetch_topics(self, chat: Chat, topics: List[Chat]) -> None:
-        for topic in topics:
-            self._queue_prefetch([chat], topic_id=topic.id)
+            self._prefetch_queue.put_nowait(key)
 
     async def _prefetch_worker(self) -> None:
         while True:
-            generation, chat, topic_id = await self._prefetch_queue.get()
+            generation, chat_id = await self._prefetch_queue.get()
             try:
-                if generation != self._chat_list_generation:
-                    continue
-                repository = self.repository
-                if chat.image_url and topic_id is None:
-                    try:
-                        await repository.get_chat_avatar(chat.id)
-                    except Exception as error:
-                        if isinstance(error, TelegramUnavailable) and (
-                            error.retry_after is not None
-                        ):
-                            raise
-                        # An optional avatar failure must not skip history or
-                        # topic prefetch, except for a surfaced flood wait.
-                        logger.warning(
-                            "chat_avatar_prefetch_failed",
-                            chat_id=chat.id,
-                            category=type(error).__name__,
-                        )
-                if generation != self._chat_list_generation:
-                    continue
-                if chat.type == ChatType.FORUM and topic_id is None:
-                    page = await self.get_forum_topics_page(chat.id)
-                    if generation == self._chat_list_generation:
-                        self.prefetch_topics(chat, page.topics[:5])
-                else:
-                    await self.get_chat_messages(chat.id, topic_id=topic_id)
+                if generation == self._chat_list_generation:
+                    await self.repository.get_chat_avatar(chat_id)
             except Exception as error:
                 logger.warning(
-                    "chat_prefetch_failed",
-                    chat_id=chat.id,
+                    "chat_avatar_prefetch_failed",
+                    chat_id=chat_id,
                     category=type(error).__name__,
                 )
             except asyncio.CancelledError:
@@ -362,7 +363,7 @@ class ChatInteractor:
                 # account is switched without cancelling this worker itself.
                 raise_if_cancelled()
             finally:
-                self._prefetch_pending.discard((generation, chat.id, topic_id))
+                self._prefetch_pending.discard((generation, chat_id))
                 self._prefetch_queue.task_done()
 
     async def run_prefetch_workers(self) -> None:
@@ -394,47 +395,29 @@ class ChatInteractor:
             # An in-flight scan may include a peer absent from the old list.
             if known_chat or self._chat_list_lock.locked():
                 self._chat_list_revision += 1
-            if known_chat:
                 if len(self._dirty_chat_ids) >= 1000:
                     self._invalidate_chat_list()
                     self._dirty_chat_ids.clear()
                 self._dirty_chat_ids.add(peer_id)
-            for key, (_, messages) in list(self._messages.items()):
-                if any(
-                    message.sender_id == peer_id
-                    or any(
-                        part.sender_id == peer_id for part in message.album_parts or ()
-                    )
-                    for message in messages
-                ):
+            for key, cached in list(self._messages.items()):
+                if any(message.sender_id == peer_id for message in cached.raw):
                     del self._messages[key]
             return
         if event.chat_id and event.type == "reaction_update" and event.message_model:
             # Reaction events contain only a message ID and reactions. Patch
             # those fields, never replace complete messages with the partial model.
             self._bump_message_version(event.chat_id)
-            for key, (cached_at, messages) in list(self._messages.items()):
+            for key, cached in self._messages.items():
                 if key[0] != event.chat_id:
                     continue
-                updated = []
-                changed = False
-                for message in messages:
-                    changes: dict[str, Any] = {}
+                for index, message in enumerate(cached.raw):
                     if message.id == event.message_model.id:
-                        changes["reactions"] = list(event.message_model.reactions)
-                    if message.album_parts:
-                        parts = [
-                            replace(part, reactions=list(event.message_model.reactions))
-                            if part.id == event.message_model.id
-                            else part
-                            for part in message.album_parts
-                        ]
-                        if any(a is not b for a, b in zip(parts, message.album_parts)):
-                            changes["album_parts"] = parts
-                    updated.append(replace(message, **changes) if changes else message)
-                    changed |= bool(changes)
-                if changed:
-                    self._messages[key] = (cached_at, updated)
+                        raw = cached.raw.copy()
+                        raw[index] = replace(
+                            message, reactions=list(event.message_model.reactions)
+                        )
+                        self._messages[key] = replace(cached, raw=raw)
+                        break
             return
         if event.chat_id and event.type in {
             "message",
@@ -469,29 +452,11 @@ class ChatInteractor:
             "reaction_update",
             "action",
         }:
-            was_cached = any(key[0] == event.chat_id for key in self._messages)
             self._bump_message_version(event.chat_id)
             for key in list(self._messages):
                 if key[0] == event.chat_id:
                     del self._messages[key]
             self._forum_topics.pop(event.chat_id, None)
-            now = time.monotonic()
-            if (
-                was_cached
-                and self._chat_list
-                and now - self._last_event_prefetch.get(event.chat_id, float("-inf"))
-                >= EVENT_PREFETCH_INTERVAL
-            ):
-                chat = next(
-                    (chat for chat in self._chat_list[1] if chat.id == event.chat_id),
-                    None,
-                )
-                if chat:
-                    self._last_event_prefetch[event.chat_id] = now
-                    self._last_event_prefetch.move_to_end(event.chat_id)
-                    while len(self._last_event_prefetch) > MAX_EVENT_PREFETCH_TRACKED:
-                        self._last_event_prefetch.popitem(last=False)
-                    self._queue_prefetch([chat], topic_id=event.topic_id)
 
     async def get_chat(self, chat_id: int, *, refresh: bool = False) -> Optional[Chat]:
         raise_if_task_stopped()
@@ -554,7 +519,8 @@ class ChatInteractor:
                     raise_if_task_stopped()
                     cached[1][cached_card[0]] = chat
                 raise_if_task_stopped()
-                self._dirty_chat_ids.discard(chat_id)
+                if not self._chat_list_lock.locked():
+                    self._dirty_chat_ids.discard(chat_id)
             raise_if_task_stopped()
             return chat
         raise TelegramUnavailable()
@@ -709,42 +675,43 @@ class ChatInteractor:
         key = (chat_id, topic_id)
         lock = self._message_locks.setdefault(key, asyncio.Lock())
         async with lock:
-            retries = 0
-            while True:
+            for _ in range(3):
                 self._ensure_repository_current(repository)
                 cached = self._messages.get(key)
-                if cached and time.monotonic() - cached[0] < (
-                    MESSAGE_CACHE_TTL if cached[1] else EMPTY_CACHE_TTL
-                ):
-                    self._messages.move_to_end(key)
-                    self._ensure_repository_current(repository)
-                    return cached[1]
-                generation = self._chat_list_generation
                 version = self._message_version(chat_id)
-                raw = await repository.get_messages(
-                    chat_id, topic_id=topic_id, offset_id=0
-                )
-                self._ensure_repository_current(repository)
-                raw = await self._complete_album_boundary(
-                    repository, chat_id, topic_id, raw
-                )
-                self._ensure_repository_current(repository)
-                if generation != self._chat_list_generation:
-                    continue
+                if cached and cached.fresh():
+                    if not cached.checks_dirty:
+                        self._messages.move_to_end(key)
+                        return cached.messages
+                    raw = cached.raw
+                else:
+                    cached = None
+                    raw = await repository.get_messages(
+                        chat_id, topic_id=topic_id, offset_id=0
+                    )
+                    self._ensure_repository_current(repository)
+                    raw = await self._complete_album_boundary(
+                        repository, chat_id, topic_id, raw
+                    )
+                    self._ensure_repository_current(repository)
+                    if version != self._message_version(chat_id):
+                        continue
                 if self.attach_ad_checks:
                     raw = await self.attach_ad_checks(chat_id, raw)
-                messages = group_messages_into_albums(raw)
                 self._ensure_repository_current(repository)
                 if version != self._message_version(chat_id):
-                    retries += 1
-                    if retries < 3:
-                        continue
-                    # Do not present a snapshot known to have missed changes as
-                    # an authoritative history (especially an empty chat).
-                    raise TelegramUnavailable()
-                self._messages[key] = (time.monotonic(), messages)
+                    continue
+                if cached and (
+                    not cached.fresh() or self._messages.get(key) is not cached
+                ):
+                    continue
+                entry = _CachedHistory(
+                    cached.cached_at if cached else time.monotonic(), raw
+                )
+                self._messages[key] = entry
                 self._messages.move_to_end(key)
                 while len(self._messages) > MAX_MESSAGE_CACHES:
                     self._messages.popitem(last=False)
                 self._ensure_repository_current(repository)
-                return messages
+                return entry.messages
+            raise TelegramUnavailable()

@@ -25,9 +25,24 @@ from telethon.sessions import StringSession
 
 from src.adapters.telegram import TelethonAdapter
 from src.adapters.valkey_repo import ValkeyEventRepository
-from src.application.interactors import CHAT_PAGE_SIZE, ChatInteractor
+from src.ai.decisions import DecisionsClassifier
+from src.application.interactors import (
+    CHAT_PAGE_SIZE,
+    MESSAGE_CACHE_TTL,
+    ChatInteractor,
+)
 from src.config import get_settings
-from src.domain.models import Chat, ChatType, Message, MessageContext, SystemEvent
+from src.domain.errors import AccountChanged
+from src.domain.models import (
+    AdCheck,
+    Chat,
+    ChatType,
+    ForumTopicPage,
+    Message,
+    MessageContext,
+    Reaction,
+    SystemEvent,
+)
 from src.infrastructure.maintenance import job_telegram_recovery
 from src.rules.models import Rule, RuleType
 from src.rules.service import RuleService
@@ -516,25 +531,29 @@ class AccountScope(unittest.IsolatedAsyncioTestCase):
         event = SystemEvent("message", "", "Test", chat_id=-42, message_model=message)
         transport = httpx2.AsyncClient
         calls = []
+        clients = []
+
+        def create_client(**kwargs):
+            client = transport(transport=httpx2.MockTransport(respond), **kwargs)
+            clients.append(client)
+            return client
 
         def respond(request):
             payload = json.loads(request.content)
             calls.append(payload["input"])
             self.assertEqual(str(request.url), "https://api.openai.com/v1/decisions")
             self.assertEqual(request.headers["Authorization"], "Bearer fixture")
+            self.assertNotIn("Cookie", request.headers)
             self.assertEqual(payload["model"], "gpt-6-luna")
             self.assertEqual(payload["questions"][0]["type"], "predicate")
             alias = payload["input"].split()[2]
             self.assertEqual(payload["questions"][0]["instructions"], f"Check {alias}")
-            return httpx2.Response(status, json={"answers": [answer]})
+            return httpx2.Response(
+                status, json={"answers": [answer]}, headers={"Set-Cookie": "id=fixture"}
+            )
 
         with (
-            patch(
-                "src.ai.decisions.httpx2.AsyncClient",
-                side_effect=lambda **kw: transport(
-                    transport=httpx2.MockTransport(respond), **kw
-                ),
-            ),
+            patch("src.ai.decisions.httpx2.AsyncClient", create_client),
             patch(
                 "src.ai.decisions.prompt", return_value="Check deals+today@example.org"
             ),
@@ -583,6 +602,256 @@ class AccountScope(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await save()).status_code, 200)
             await service.handle_new_message_event(event)
             self.assertEqual(len(calls), 6)
+            self.assertEqual(len(clients), 1)
+            self.assertFalse(clients[0].is_closed)
+            await service.retire_account()
+            self.assertTrue(clients[0].is_closed)
+
+    async def test_busy_checks_keep_read_before_reaction_for_admitted_messages(self):
+        started, release = asyncio.Event(), asyncio.Event()
+        actions = []
+        calls = []
+
+        async def classify(key, text):
+            calls.append(text)
+            if len(calls) == 4:
+                started.set()
+            await release.wait()
+            return 0.99
+
+        async def read(chat_id, *args, **kwargs):
+            actions.append((chat_id, "read"))
+            return True
+
+        async def react(chat_id, *args):
+            actions.append((chat_id, "react"))
+            return True
+
+        def snapshot(chat_id):
+            return self.user, {
+                RuleType.AI_AUTOREAD: Rule(
+                    1,
+                    chat_id,
+                    rule_type=RuleType.AI_AUTOREAD,
+                    config={"provider": "decisions"},
+                ),
+                RuleType.AUTOREACT: Rule(
+                    1,
+                    chat_id,
+                    rule_type=RuleType.AUTOREACT,
+                    config={"emoji": "👍", "target_users": []},
+                ),
+            }
+
+        snapshots = {i: snapshot(i) for i in range(1, 13)}
+        rules = SimpleNamespace(
+            get_snapshot=AsyncMock(side_effect=lambda _, chat, topic: snapshots[chat]),
+            save_ad_check=AsyncMock(),
+        )
+        self.adapter.mark_automatic_as_read = read
+        self.adapter.send_automatic_reaction = react
+        service = RuleService(rules, None, self.adapter, None, openai_api_key="fixture")
+
+        async def dispatch(i):
+            msg = Message(i, str(i), datetime.now(timezone.utc), "Peer", False)
+            await service.handle_new_message_event(
+                SystemEvent("message", "", "Group", chat_id=i, message_model=msg)
+            )
+
+        self.addAsyncCleanup(service.retire_account)
+        with patch.object(DecisionsClassifier, "ad_probability", side_effect=classify):
+            async with asyncio.timeout(3), asyncio.TaskGroup() as group:
+                for i in range(1, 5):
+                    group.create_task(dispatch(i))
+                await started.wait()
+                for i in range(5, 13):
+                    await dispatch(i)
+                self.assertEqual(actions, [(i, "react") for i in range(5, 13)])
+                release.set()
+        self.assertCountEqual(calls, ["1", "2", "3", "4"])
+        for i in range(1, 5):
+            self.assertEqual([a for chat, a in actions if chat == i], ["read", "react"])
+
+    async def test_bot_matches_follow_the_current_snapshot(self):
+        service = RuleService(None, None, self.adapter, None)
+        msg = Message(
+            1,
+            "Hello",
+            datetime.now(timezone.utc),
+            "Peer",
+            False,
+            sender_username="NewsBot",
+        )
+        event = SystemEvent("message", "", "Group", chat_id=-7, message_model=msg)
+        for setting, expected in (
+            (" @NEWSbot, , Other ", True),
+            ("other", False),
+            ("", False),
+            ("newsbot", True),
+        ):
+            user = replace(self.user, autoread_bots=setting)
+            result = await service.get_read_decision(
+                event, msg, (user, {}), ai_policy_current=None
+            )
+            self.assertEqual(result.should_read, expected)
+
+    async def test_album_replay_window_starts_on_completion(self):
+        pending = {}
+
+        async def react(chat, msg, emoji, validate, complete):
+            pending[msg] = complete
+            return True
+
+        self.adapter.send_automatic_reaction = react
+        service = RuleService(None, None, self.adapter, None)
+        rule = Rule(
+            1,
+            7,
+            rule_type=RuleType.AUTOREACT,
+            config={"emoji": "👍", "target_users": []},
+        )
+
+        async def part(i, album):
+            msg = Message(
+                i, "", datetime.now(timezone.utc), "Peer", False, grouped_id=album
+            )
+            await service.apply_autoreact(
+                7,
+                None,
+                msg,
+                snapshot=(self.user, {RuleType.AUTOREACT: rule}),
+                adapter=self.adapter,
+                generation=0,
+            )
+
+        with patch("src.rules.service.time") as clock:
+            clock.monotonic.return_value = 0
+            await part(1, 11)
+            await part(2, 22)
+            await pending[2](True)
+            clock.monotonic.return_value = 59
+            await part(3, 22)
+            clock.monotonic.return_value = 60
+            await part(4, 11)
+            await pending[1](True)
+            await part(5, 22)
+            await part(6, 11)
+            await pending[5](False)
+            await part(7, 22)
+        self.assertEqual(list(pending), [1, 2, 5, 7])
+
+    def test_ad_check_notification_only_reaches_matching_transcripts(self):
+        events = self.account.events
+        clients = [
+            events.subscribe(*scope) for scope in [(7,), (7, 3), (7, 4), (8,), ()]
+        ]
+        msg = Message(1, "Offer", datetime.now(timezone.utc), "Peer", False)
+        event = SystemEvent(
+            "message", "", "Group", chat_id=7, topic_id=3, message_model=msg
+        )
+        events.notify_ad_check(event, AdCheck("decisions", "ad", 0.99))
+        self.assertEqual([c.queue.qsize() for c in clients], [1, 1, 0, 0, 0])
+        for client in clients[:2]:
+            self.assertEqual(json.loads(client.queue.get_nowait())["label"], "Ad · 99%")
+
+    async def test_cached_album_refreshes_checks_for_chat_and_topic_without_extending_ttl(
+        self,
+    ):
+        run_migrations(self.isolated_app().root_path)
+        path = get_settings().DB_PATH
+        await SqliteUserRepository(path).create_user(self.user)
+        rules = SqliteRuleRepository(path, user_id=1)
+        stamp = datetime.now(timezone.utc)
+        head = Message(8, "", stamp, "Peer", False, grouped_id=11, edit_date=stamp)
+        caption = replace(head, id=7, text="Offer")
+        self.adapter.get_messages = AsyncMock(
+            side_effect=lambda chat, **kw: (
+                [] if kw["topic_id"] == 4 else [head, caption]
+            )
+        )
+        attach = AsyncMock(wraps=rules.attach_ad_checks)
+        history = ChatInteractor(self.adapter, None, attach_ad_checks=attach)
+        read = history.get_chat_messages
+        with patch("src.application.interactors.time") as clock:
+            clock.monotonic.return_value = 0
+            for topic in (None, 3, 4):
+                await read(7, topic)
+            revision = history.transcript_revision(7, 3)
+            clock.monotonic.return_value = 1
+            ad = AdCheck("decisions", "ad", 0.99)
+            await rules.save_ad_check(7, caption, ad)
+            history.ad_check_changed(7, 3, caption)
+            self.assertNotEqual(history.transcript_revision(7, 3), revision)
+            reaction = Reaction("👍", 1, False)
+            await history.handle_event(
+                SystemEvent(
+                    "reaction_update",
+                    "",
+                    "",
+                    chat_id=7,
+                    message_model=replace(caption, reactions=[reaction]),
+                )
+            )
+            for topic in (None, 3):
+                (album,) = await read(7, topic)
+                self.assertEqual(
+                    (album.id, album.text, album.ad_checks), (8, "Offer", ())
+                )
+                self.assertEqual(
+                    album.album_parts,
+                    [replace(caption, ad_checks=(ad,), reactions=[reaction]), head],
+                )
+            await read(7, 4)
+            await read(7, 3)
+            self.assertEqual(attach.await_count, 5)
+            self.assertEqual(self.adapter.get_messages.await_count, 3)
+            clock.monotonic.return_value = MESSAGE_CACHE_TTL
+            await read(7, 3)
+            self.assertEqual(self.adapter.get_messages.await_count, 4)
+            edited = replace(caption, text="New")
+            self.adapter.get_messages.side_effect = None
+            self.adapter.get_messages.return_value = [head, edited]
+            history.ad_check_changed(7, 3, edited)
+            (album,) = await read(7, 3)
+            self.assertEqual(album.text, "New")
+            self.assertFalse(album.album_parts[0].ad_checks)
+
+    async def test_check_refresh_discards_racing_labels_edits_and_retired_account(self):
+        msg = Message(8, "Old", datetime.now(timezone.utc), "Peer", False)
+        self.adapter.get_messages = AsyncMock(return_value=[msg])
+        history = ChatInteractor(self.adapter, None)
+        read = history.get_chat_messages
+        result = AdCheck("decisions", "ad", 0.93)
+
+        async def attach(chat, rows):
+            if change := changes.pop(0):
+                await change()
+                return rows
+            return [replace(row, ad_checks=(result,)) for row in rows]
+
+        async def relabel():
+            history.ad_check_changed(7, None)
+
+        async def edit():
+            self.adapter.get_messages.return_value = [replace(msg, text="New")]
+            await history.handle_event(SystemEvent("edited", "New", "", chat_id=7))
+
+        async def retire():
+            history.replace_repository(SimpleNamespace())
+
+        await read(7)
+        history.attach_ad_checks = attach
+        changes = [relabel, None, edit, None, retire]
+        await relabel()
+        page, other = await asyncio.gather(read(7), read(7))
+        self.assertEqual(page, other)
+        self.assertEqual(page[0].ad_checks, (result,))
+        self.adapter.get_messages.assert_awaited_once()
+        await relabel()
+        self.assertEqual((await read(7))[0].text, "New")
+        await relabel()
+        with self.assertRaises(AccountChanged):
+            await read(7)
 
     async def test_manual_ad_check_rechecks_same_second_edits_and_expired_results(self):
         run_migrations(self.isolated_app().root_path)
@@ -613,7 +882,10 @@ class AccountScope(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result.status_code, 200)
             self.assertEqual((await result.get_json())["label"], label)
 
-        with patch("src.rules.service.ad_probability", side_effect=[0.99, 0.01, 0.92]):
+        self.addAsyncCleanup(self.account.rule_service.retire_account)
+        with patch.object(
+            DecisionsClassifier, "ad_probability", side_effect=[0.99, 0.01, 0.92]
+        ):
             await check(offer, "Ad · 99%")
             await check(update, "Below cutoff · 1%")
             await check(update, "Below cutoff · 1%")
@@ -649,7 +921,10 @@ class AccountScope(unittest.IsolatedAsyncioTestCase):
                 json={"chat_id": 42, "msg_id": 7, "revision": revision},
             )
 
-        with patch("src.rules.service.ad_probability", return_value=0.01) as provider:
+        self.addAsyncCleanup(self.account.rule_service.retire_account)
+        with patch.object(
+            DecisionsClassifier, "ad_probability", return_value=0.01
+        ) as provider:
             for revision in [None, "", 42]:
                 self.assertEqual((await check(revision)).status_code, 400)
             original = replace(shown, text="Offer", edit_date=None)
@@ -678,8 +953,9 @@ class AccountScope(unittest.IsolatedAsyncioTestCase):
         self.adapter.get_message_context = AsyncMock(
             return_value=MessageContext(message, None, True)
         )
-        with patch(
-            "src.rules.service.ad_probability", side_effect=[TimeoutError(), 0.9]
+        self.addAsyncCleanup(self.account.rule_service.retire_account)
+        with patch.object(
+            DecisionsClassifier, "ad_probability", side_effect=[TimeoutError(), 0.9]
         ) as classify:
             for label, retryable in (
                 ("Check timed out", True),
@@ -707,6 +983,7 @@ class AccountScope(unittest.IsolatedAsyncioTestCase):
         service = self.account.rule_service = RuleService(
             rules, None, self.adapter, users, openai_api_key="fixture"
         )
+        self.addAsyncCleanup(service.retire_account)
         self.adapter.mark_automatic_as_read = AsyncMock(return_value=True)
         stamp = datetime.now(timezone.utc).replace(microsecond=0)
         for index, scenario in enumerate(("match", "edited", "disabled"), 1):
@@ -741,8 +1018,8 @@ class AccountScope(unittest.IsolatedAsyncioTestCase):
                 self.adapter.mark_automatic_as_read.reset_mock()
                 with (
                     patch("src.rules.service.AI_MAX_CONCURRENT", 1),
-                    patch(
-                        "src.rules.service.ad_probability", side_effect=classify
+                    patch.object(
+                        DecisionsClassifier, "ad_probability", side_effect=classify
                     ) as ai,
                     patch.object(rules, "get_snapshot", snapshot),
                 ):
@@ -1222,6 +1499,77 @@ class AccountScope(unittest.IsolatedAsyncioTestCase):
         expired = await self.client.get(next_path)
         self.assertEqual(expired.status_code, 410)
 
+    async def test_browsing_lists_and_live_updates_leave_history_on_demand(self):
+        interactor = self.account.chat_interactor
+        group = Chat(-7, "Group", 1, ChatType.GROUP, image_url="/media/avatar/-7")
+        forum = Chat(-8, "Forum", 1, ChatType.FORUM)
+        topic = Chat(10, "Topic", 1, ChatType.TOPIC)
+        self.adapter.get_chats = AsyncMock(return_value=[group, forum])
+        self.adapter.get_forum_topics_page = AsyncMock(
+            return_value=ForumTopicPage([topic], None)
+        )
+        latest = Message(1, "First", datetime.now(timezone.utc), "Peer", False)
+        self.adapter.get_messages = AsyncMock(return_value=[latest])
+        workers = asyncio.create_task(interactor.run_prefetch_workers())
+        try:
+            async with asyncio.timeout(3):
+                self.assertEqual(
+                    (await self.client.get("/accounts/1/")).status_code, 200
+                )
+                await interactor._prefetch_queue.join()
+                self.adapter.get_chat_avatar.assert_awaited_once_with(-7)
+                self.adapter.get_forum_topics_page.assert_not_awaited()
+                self.assertEqual(
+                    (await self.client.get("/accounts/1/forum/-8")).status_code, 200
+                )
+                await interactor._prefetch_queue.join()
+                self.adapter.get_messages.assert_not_awaited()
+                self.assertEqual(await interactor.get_chat_messages(-7), [latest])
+                await interactor.handle_event(
+                    SystemEvent("message", "Next", "Group", chat_id=-7)
+                )
+                await interactor._prefetch_queue.join()
+                self.adapter.get_messages.assert_awaited_once()
+                updated = replace(latest, id=2, text="Next")
+                self.adapter.get_messages.return_value = [updated]
+                self.assertEqual(await interactor.get_chat_messages(-7), [updated])
+        finally:
+            workers.cancel()
+            await asyncio.gather(workers, return_exceptions=True)
+
+    async def test_full_scan_reuses_cards_unless_an_event_races_the_scan(self):
+        interactor = self.account.chat_interactor
+        original = Chat(42, "Original", 0, ChatType.USER)
+        fresh = replace(original, name="Fresh")
+        latest = replace(original, name="Latest")
+        event = SystemEvent("message", "Changed", "Fixture", chat_id=42)
+        self.adapter.get_chats = AsyncMock(return_value=[original])
+        self.adapter.get_chat = AsyncMock(return_value=latest)
+        await interactor.get_chat_list()
+        await interactor.handle_event(event)
+        self.adapter.get_chats.return_value = [fresh]
+        await interactor.get_chat_list()
+        self.assertEqual(await interactor.get_chat(42), fresh)
+        self.adapter.get_chat.assert_not_awaited()
+
+        async def raced_scan():
+            await interactor.handle_event(event)
+            return [fresh]
+
+        self.adapter.get_chats.side_effect = raced_scan
+        await interactor.get_chat_list(refresh=True)
+        self.assertEqual(await interactor.get_chat(42), latest)
+        self.adapter.get_chat.assert_awaited_once_with(42)
+
+        async def scan_with_live_card_refresh():
+            await interactor.handle_event(event)
+            self.assertEqual(await interactor.get_chat(42, refresh=True), latest)
+            return [fresh]
+
+        self.adapter.get_chats.side_effect = scan_with_live_card_refresh
+        await interactor.get_chat_list(refresh=True)
+        self.assertEqual(await interactor.get_chat(42), latest)
+
     async def test_debug_history_does_not_store_message_previews(self):
         repo = ValkeyEventRepository("redis://127.0.0.1:6379", user_id=1)
         self.addAsyncCleanup(repo.close)
@@ -1229,12 +1577,21 @@ class AccountScope(unittest.IsolatedAsyncioTestCase):
         pipe.__aenter__.return_value = pipe
         pipe.execute = AsyncMock()
         text = "Private message preview"
-        event = SystemEvent("message", text, "Fixture", chat_id=21)
+        event = SystemEvent(
+            "message",
+            text,
+            "Fixture",
+            chat_id=21,
+            message_model=Message(1, text, datetime.now(timezone.utc), "Peer", False),
+            rendered_html=f"<b>{text}</b>",
+        )
         with patch.object(repo.redis, "pipeline", return_value=pipe):
             await repo.add_event(event)
         payload = json.loads(next(iter(pipe.zadd.call_args.args[1])))
         self.assertEqual(payload["text"], "New message")
         self.assertEqual(payload["chat_id"], 21)
+        self.assertIsNone(payload["message_model"])
+        self.assertIsNone(payload["rendered_html"])
         self.assertEqual(event.text, text)
 
     async def test_all_accounts_redirects_when_fewer_than_two_accounts_are_saved(self):

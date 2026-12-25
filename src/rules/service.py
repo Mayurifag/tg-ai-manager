@@ -1,5 +1,6 @@
 import asyncio
 import time
+from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
@@ -11,8 +12,8 @@ from telethon.errors import FloodPremiumWaitError, FloodWaitError
 
 from src.adapters.telegram.client import TelethonAdapter
 from src.adapters.valkey_repo import ValkeyActionRepository
+from src.ai.decisions import AD_PROBABILITY_THRESHOLD, DecisionsClassifier
 from src.ai.gemini import GeminiClassifier
-from src.ai.decisions import AD_PROBABILITY_THRESHOLD, ad_probability
 from src.domain.errors import AccountChanged
 from src.domain.models import ActionLog, AdCheck, Chat, ChatType, Message, SystemEvent
 from src.infrastructure.action_logging import record_action
@@ -80,7 +81,8 @@ class RuleService:
         self.on_ad_check = on_ad_check
         self._ai_classifier: Optional[GeminiClassifier] = None
         self._ai_classifier_key: Optional[Tuple[str, str, Optional[str]]] = None
-        self._retired_ai_classifiers: list[GeminiClassifier] = []
+        self._decisions_classifier: DecisionsClassifier | None = None
+        self._retired_ai_classifiers: list[GeminiClassifier | DecisionsClassifier] = []
         self._ai_active = 0
         self._decisions_in_flight: dict[tuple[int, int, int], _DecisionsCheck] = {}
         self._ai_policy_global = _AIPolicyEpoch()
@@ -91,7 +93,9 @@ class RuleService:
         # Pending work does not expire while waiting in the Telegram queue.
         self._album_reaction_pending: Dict[Tuple[int, int], object] = {}
         # Completed reactions are retained briefly to suppress replayed events.
-        self._album_reaction_cache: Dict[Tuple[int, int], float] = {}
+        self._album_reaction_cache: OrderedDict[tuple[int, int], float] = OrderedDict()
+        self._bot_list = ""
+        self._bot_usernames: set[str] = set()
         self._regex_slots = asyncio.Semaphore(4)
         self._account_generation = 0
 
@@ -101,6 +105,8 @@ class RuleService:
         await self.invalidate_ai(close_active=True)
         self._album_reaction_pending.clear()
         self._album_reaction_cache.clear()
+        self._bot_list = ""
+        self._bot_usernames.clear()
 
     async def invalidate_ai(self, *, close_active: bool = False) -> None:
         self._ai_policy_global.revision += 1
@@ -108,6 +114,9 @@ class RuleService:
             self._retired_ai_classifiers.append(self._ai_classifier)
         self._ai_classifier = None
         self._ai_classifier_key = None
+        if self._decisions_classifier is not None:
+            self._retired_ai_classifiers.append(self._decisions_classifier)
+            self._decisions_classifier = None
         if close_active or self._ai_active == 0:
             await self._close_retired_ai_classifiers()
 
@@ -158,7 +167,9 @@ class RuleService:
         retired, self._retired_ai_classifiers = self._retired_ai_classifiers, []
         started = [False] * len(retired)
 
-        async def close_classifier(index: int, classifier: GeminiClassifier) -> None:
+        async def close_classifier(
+            index: int, classifier: GeminiClassifier | DecisionsClassifier
+        ) -> None:
             started[index] = True
             try:
                 await classifier.close()
@@ -212,12 +223,16 @@ class RuleService:
         if user.autoread_polls and message.is_poll:
             return ReadDecision(True, "global_poll")
 
-        if user.autoread_bots:
-            bots_input = [b.strip() for b in user.autoread_bots.split(",") if b.strip()]
-            target_usernames = {b.lstrip("@").lower() for b in bots_input}
-
-            sender_username = (message.sender_username or "").lower()
-            if sender_username and sender_username in target_usernames:
+        if user.autoread_bots and message.sender_username:
+            if user.autoread_bots != self._bot_list:
+                self._bot_usernames = {
+                    name.lstrip("@").lower()
+                    for entry in user.autoread_bots.split(",")
+                    if (name := entry.strip())
+                }
+                self._bot_list = user.autoread_bots
+            sender_username = message.sender_username.lower()
+            if sender_username in self._bot_usernames:
                 return ReadDecision(True, f"global_bot_{sender_username}")
 
         raw_text = message.classification_text
@@ -607,7 +622,11 @@ class RuleService:
                 return None
             raise_if_task_stopped()
             if provider == "decisions" and self.openai_api_key:
-                score = await ad_probability(self.openai_api_key, raw_text)
+                if self._decisions_classifier is None:
+                    self._decisions_classifier = DecisionsClassifier()
+                score = await self._decisions_classifier.ad_probability(
+                    self.openai_api_key, raw_text
+                )
                 if score is None:
                     return AdCheck(provider, "refused")
                 return AdCheck(
@@ -674,14 +693,11 @@ class RuleService:
         album_attempt = None
         if message.grouped_id:
             now = time.monotonic()
-            self._album_reaction_cache = {
-                k: v for k, v in self._album_reaction_cache.items() if now - v < 60
-            }
+            completed = self._album_reaction_cache
+            while completed and now - next(iter(completed.values())) >= 60:
+                completed.popitem(last=False)
             album_key = (chat_id, message.grouped_id)
-            if (
-                album_key in self._album_reaction_pending
-                or album_key in self._album_reaction_cache
-            ):
+            if album_key in self._album_reaction_pending or album_key in completed:
                 return
             album_attempt = object()
             self._album_reaction_pending[album_key] = album_attempt
@@ -708,11 +724,7 @@ class RuleService:
                 if success:
                     self._album_reaction_cache[album_key] = completed_at
                     if len(self._album_reaction_cache) > 500:
-                        self._album_reaction_cache = dict(
-                            sorted(
-                                self._album_reaction_cache.items(), key=lambda x: x[1]
-                            )[-500:]
-                        )
+                        self._album_reaction_cache.popitem(last=False)
 
         try:
             accepted = await adapter.send_automatic_reaction(

@@ -89,22 +89,26 @@ def sanitize_html(value: str) -> str:
     return "".join(sanitizer.parts)
 
 
+class _TextExtractor(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts: list[str] = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag.lower() == "br":
+            self.parts.append("\n")
+
+    def handle_data(self, data):
+        self.parts.append(data)
+
+
 def html_to_text(value: str) -> str:
     """Extract display text without interpreting stored markup in the browser."""
-
-    class TextExtractor(HTMLParser):
-        def __init__(self):
-            super().__init__(convert_charrefs=True)
-            self.parts: list[str] = []
-
-        def handle_starttag(self, tag, attrs):
-            if tag.lower() == "br":
-                self.parts.append("\n")
-
-        def handle_data(self, data):
-            self.parts.append(data)
-
-    parser = TextExtractor()
-    parser.feed(value or "")
+    if not value:
+        return ""
+    if "<" not in value and "&" not in value:
+        return value
+    parser = _TextExtractor()
+    parser.feed(value)
     parser.close()
     return "".join(parser.parts)

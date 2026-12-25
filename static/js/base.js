@@ -7,6 +7,56 @@ window.TG.mutationHeaders = {
   "X-Account-Token": window.TG_CONFIG.account,
 };
 
+let pendingPrefetch;
+let prefetchController;
+let prefetchedPath;
+function prefetchChat(event) {
+  if (event.defaultPrevented || event.button > 0) return;
+  if (event.pointerType === "touch" && event.type !== "click") return;
+  const link = event.target.closest?.("a.chat-card-link");
+  if (!link) return;
+  if (event.relatedTarget && link.contains(event.relatedTarget)) return;
+  const url = new URL(link.href);
+  if (url.origin !== location.origin) return;
+  const match = url.pathname.match(
+    /^(\/accounts\/\d+)\/chat\/(-?\d+)(?:\/topic\/(\d+))?$/,
+  );
+  if (!match) return;
+  clearTimeout(pendingPrefetch?.timer);
+  pendingPrefetch = null;
+  if (prefetchedPath === url.pathname) return;
+  function start() {
+    pendingPrefetch = null;
+    if (!link.isConnected) return;
+    prefetchController?.abort();
+    prefetchController = new AbortController();
+    prefetchedPath = url.pathname;
+    const topic = match[3] ? `?topic_id=${match[3]}` : "";
+    fetch(`${match[1]}/api/chat/${match[2]}/history${topic}`, {
+      method: "HEAD",
+      signal: prefetchController.signal,
+      keepalive: true,
+    }).catch(() => {});
+  }
+  if (event.type === "pointerdown" || event.type === "click") start();
+  else pendingPrefetch = { link, timer: setTimeout(start, 120) };
+}
+document.addEventListener("pointerover", prefetchChat);
+document.addEventListener("focusin", prefetchChat);
+document.addEventListener("pointerdown", prefetchChat);
+document.addEventListener("click", prefetchChat);
+function leaveChat(event) {
+  const link = event.target.closest?.("a.chat-card-link");
+  if (!link || link.contains(event.relatedTarget)) return;
+  if (pendingPrefetch?.link === link) {
+    clearTimeout(pendingPrefetch.timer);
+    pendingPrefetch = null;
+  }
+  if (prefetchedPath === link.pathname) prefetchedPath = null;
+}
+document.addEventListener("pointerout", leaveChat);
+document.addEventListener("focusout", leaveChat);
+
 const sidebarToggle = document.getElementById("sidebar-toggle");
 if (sidebarToggle) {
   const sidebar = document.documentElement.classList;
